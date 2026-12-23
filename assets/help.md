@@ -39,7 +39,7 @@ When the open file changes on disk (a sync, `git pull`, another editor), QuillNo
 | Drag and drop | Move onto a folder (or below the files: the top folder) |
 | Right-click | New file, new folder, rename, delete, reveal in File Explorer |
 
-The buttons at the top of the explorer make a new file or folder, and the funnel shows only Markdown files (hiding `data` folders and other files).
+The buttons at the top of the explorer make a new file or folder, and the funnel shows only Markdown files (hiding `data` folders and other files). Drag the edge of the explorer or the outline to resize it.
 
 When a renamed or moved note has links to it (`[[name]]` or relative `.md` links), QuillNotes offers to update them, along with the relative links inside the moved notes.
 

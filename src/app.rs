@@ -27,8 +27,8 @@ use crate::options::{Prefs, RenderOptions};
 use crate::palette::{Command, Mode, Palette, Target};
 use crate::platform;
 use crate::render::{
-    FieldId, FieldView, FindPart, FindView, HeaderView, OutlineView, PaletteItem, PaletteView,
-    PopupView, SidebarButton, Status, TableUi, View, ViewMode,
+    FieldId, FieldView, FindPart, FindView, HeaderView, OUTLINE_W, OutlineView, PaletteItem,
+    PaletteView, PopupView, SIDEBAR_W, SidebarButton, Status, TableUi, View, ViewMode,
 };
 use crate::settings::Settings;
 use crate::slash::{self, SlashCmd};
@@ -210,6 +210,8 @@ enum Drag {
     Scrollbar(f32),
     /// Selecting in a text field, from this byte range (a word, or empty).
     Field(FieldId, usize, usize),
+    /// Resizing the explorer, or the outline (true).
+    Panel(bool),
 }
 
 pub struct App {
@@ -248,7 +250,7 @@ pub struct App {
     /// True while the saved placement is applied, so a DPI change keeps the saved size.
     pub restoring_placement: bool,
     palette: Option<Palette>,
-    /// The palette row under the mouse, counted from the first visible one.
+    /// The palette or menu row under the mouse, counted from the first visible one.
     palette_hover: Option<usize>,
     /// Folded headings of the open file (`.0`), each as its text and which heading
     /// with that text it is, so folds stay on their heading as lines move.
@@ -394,6 +396,16 @@ impl App {
             view.zoom = clamp_zoom(pct / 100.0);
         }
         view.outline = settings.get("outline") == Some("on");
+        let size = |key: &str, default: f32| {
+            let saved = settings.get(key).and_then(|v| v.parse().ok());
+            saved
+                .filter(|w| (100.0..=1000.0).contains(w))
+                .unwrap_or(default)
+        };
+        view.panel_sizes = (
+            size("explorer.width", SIDEBAR_W),
+            size("outline.width", OUTLINE_W),
+        );
         let mode = settings
             .get("view_mode")
             .and_then(ViewMode::from_key)
@@ -3682,6 +3694,7 @@ impl App {
         self.slash = None;
         self.palette = Some(p);
         self.palette_hover = None;
+        self.fit_palette_rows();
         self.show_caret();
     }
 
@@ -4153,7 +4166,7 @@ impl App {
 
     pub fn on_size(&mut self, pw: u32, ph: u32) {
         self.view.resize(pw, ph, self.view.dpi);
-        self.fit_search_rows();
+        self.fit_palette_rows();
         self.relayout();
     }
 
@@ -4284,6 +4297,7 @@ impl App {
             ),
             wide: m.notes.is_some(),
             selected: m.selected,
+            hover: self.palette_hover,
             items: m
                 .matches
                 .iter()
@@ -4454,6 +4468,13 @@ impl App {
         if self.prompt_click(dx, dy) {
             return;
         }
+        if let Some(outline) = self.view.panel_edge_at(dx, dy) {
+            self.drag = Drag::Panel(outline);
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            return;
+        }
         if self.over_explorer(dx, dy) {
             return self.tree_mouse_down(dx, dy);
         }
@@ -4598,6 +4619,11 @@ impl App {
             }
             Drag::Scrollbar(_) => self.drag_scrollbar(dy - self.view.header_h()),
             Drag::Field(id, s, e) => self.field_drag(id, s..e, dx),
+            Drag::Panel(outline) => {
+                if self.view.drag_panel(outline, dx) {
+                    self.relayout();
+                }
+            }
             drag => {
                 let dy = dy - self.view.header_h();
                 let vh = self.view_h();
@@ -4695,10 +4721,14 @@ impl App {
             self.invalidate();
         }
         self.command_hover(x, y);
-        let row = self.view.palette_geom.and_then(|g| {
-            let inside = x >= g.left && x <= g.right && y >= g.items_top && y <= g.bottom;
-            inside.then_some(((y - g.items_top) / g.item_h) as usize)
-        });
+        let row = self
+            .view
+            .palette_geom
+            .or(self.view.popup_geom)
+            .and_then(|g| {
+                let inside = x >= g.left && x <= g.right && y >= g.items_top && y <= g.bottom;
+                inside.then_some(((y - g.items_top) / g.item_h) as usize)
+            });
         if row != self.palette_hover {
             self.palette_hover = row;
             self.invalidate();
@@ -4738,6 +4768,13 @@ impl App {
 
     pub fn on_mouse_up(&mut self) {
         self.tree_mouse_up();
+        if let Drag::Panel(_) = self.drag {
+            let (e, o) = self.view.panel_sizes;
+            self.save_setting(|s| {
+                s.set("explorer.width", &e.to_string());
+                s.set("outline.width", &o.to_string());
+            });
+        }
         if !matches!(self.drag, Drag::None) {
             self.drag = Drag::None;
             self.update_ime();
@@ -4792,6 +4829,13 @@ impl App {
             return IDC_HAND;
         }
         let field = self.view.field_at(dx, dy);
+        let edge = field.is_none()
+            && self.palette.is_none()
+            && !self.over_popup(dx, dy)
+            && self.view.panel_edge_at(dx, dy).is_some();
+        if matches!(self.drag, Drag::Panel(_)) || (edge && matches!(self.drag, Drag::None)) {
+            return IDC_SIZEWE;
+        }
         if matches!(self.drag, Drag::Field(..))
             || field.is_some_and(|f| self.palette.is_none() || f == FieldId::Palette)
         {

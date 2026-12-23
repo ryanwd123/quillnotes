@@ -351,4 +351,32 @@ mod tests {
         assert!(a.prompt.is_none());
         assert_eq!(a.cursor, Pos::new(1, 1));
     }
+
+    #[test]
+    fn find_and_panels_fit_narrow_windows() {
+        let mut a = app("text");
+        a.view.explorer = true;
+        a.view.outline = true;
+        a.open_prompt(PromptKind::Replace);
+        for w in [330.0, 460.0, 624.0, 900.0, 1400.0] {
+            (a.view.w, a.view.h) = (w, 500.0);
+            assert!(a.view.right() - a.view.inset() >= 100.0, "document at {w}");
+            for (part, r) in a.view.find_rects(true) {
+                assert!(r.left >= 0.0 && r.right <= w, "{part:?} at {w}");
+                assert!(r.right - r.left > 10.0, "{part:?} at {w}");
+            }
+        }
+        // The palette's rows end above the status bar.
+        a.view.h = 300.0;
+        a.open_palette(Palette::commands(&a.keymap));
+        let rows = a.palette.as_ref().unwrap().visible().0.len();
+        assert!((3..8).contains(&rows), "{rows} rows");
+        a.on_size(1000, 900);
+        assert_eq!(a.palette.as_ref().unwrap().visible().0.len(), 10);
+        // Dragged edges stay within limits, and the panels give way to the document.
+        assert!(a.view.drag_panel(false, 5000.0));
+        assert!(!a.view.drag_panel(false, 6000.0));
+        assert_eq!(a.view.panel_sizes.0, 600.0);
+        assert!(a.view.right() - a.view.inset() >= 200.0);
+    }
 }

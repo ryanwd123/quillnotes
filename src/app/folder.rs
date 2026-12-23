@@ -270,18 +270,19 @@ impl App {
             previewing: false,
         });
         self.view.search = true;
-        self.fit_search_rows();
+        self.fit_palette_rows();
         self.clamp_scroll();
         self.search_status();
     }
 
-    /// Sizes the search results list to the panel.
-    pub(super) fn fit_search_rows(&mut self) {
-        let rows = self.view.search_rows();
-        if let Some(p) = &mut self.palette
-            && p.mode == Mode::Search
-        {
-            p.set_rows(rows);
+    /// Sizes the palette's list to the room there is.
+    pub(super) fn fit_palette_rows(&mut self) {
+        if let Some(p) = &mut self.palette {
+            p.set_rows(if p.mode == Mode::Search {
+                self.view.search_rows()
+            } else {
+                self.view.palette_rows()
+            });
         }
     }
 
@@ -1244,7 +1245,7 @@ impl App {
     pub(super) fn tree_mouse_down(&mut self, x: f32, y: f32) {
         self.tree_focus = true;
         self.slash = None;
-        if let Some(b) = SidebarButton::at(x, y, self.view.ui()) {
+        if let Some(b) = SidebarButton::at(x, y, self.view.sidebar_w(), self.view.ui()) {
             return self.tree_button_click(b);
         }
         let rows = self.tree_rows();
@@ -1271,7 +1272,7 @@ impl App {
             let inside = x < self.view.sidebar_w();
             let hover = inside.then(|| self.tree_row_at(y, rows.len())).flatten();
             let button = inside
-                .then(|| SidebarButton::at(x, y, self.view.ui()))
+                .then(|| SidebarButton::at(x, y, self.view.sidebar_w(), self.view.ui()))
                 .flatten();
             if hover != self.tree_hover || button != self.tree_button {
                 self.tree_hover = hover;

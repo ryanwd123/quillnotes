@@ -156,12 +156,17 @@ fn range(a: u32, b: u32) -> DWRITE_TEXT_RANGE {
 // Window chrome sizes in DIPs at 100% UI font size (see `View::ui`); the document
 // zoom does not apply to them.
 const STATUS_H: f32 = 26.0;
-const SIDEBAR_W: f32 = 250.0;
+pub const SIDEBAR_W: f32 = 250.0;
 const SIDEBAR_HEADER_H: f32 = 34.0;
 const SIDEBAR_ROW_H: f32 = 24.0;
 const SIDEBAR_INDENT: f32 = 14.0;
 const HEADER_H: f32 = 30.0;
-const OUTLINE_W: f32 = 240.0;
+pub const OUTLINE_W: f32 = 240.0;
+/// How narrow and wide the side panels can be dragged.
+const PANEL_MIN: f32 = 140.0;
+const PANEL_MAX: f32 = 600.0;
+/// The panels give way to keep the document at least this wide.
+const DOC_MIN: f32 = 200.0;
 const FIND_W: f32 = 440.0;
 const FIND_ROW_H: f32 = 30.0;
 
@@ -221,20 +226,21 @@ impl SidebarButton {
         SidebarButton::NewFile,
     ];
 
-    /// Left edge of the button at UI scale `k`.
-    fn x(self, k: f32) -> f32 {
-        (SIDEBAR_W - 8.0 - (self as usize + 1) as f32 * SIDEBAR_BUTTON) * k
+    /// Left edge of the button in a panel `w` wide, at UI scale `k`.
+    fn x(self, w: f32, k: f32) -> f32 {
+        w - (8.0 + (self as usize + 1) as f32 * SIDEBAR_BUTTON) * k
     }
 
-    /// The header button at (x, y), panel coordinates, at UI scale `k`.
-    pub fn at(x: f32, y: f32, k: f32) -> Option<SidebarButton> {
+    /// The header button at (x, y), panel coordinates, in a panel `w`
+    /// wide at UI scale `k`.
+    pub fn at(x: f32, y: f32, w: f32, k: f32) -> Option<SidebarButton> {
         let top = (SIDEBAR_HEADER_H - SIDEBAR_BUTTON) / 2.0 * k;
         if y < top || y > top + SIDEBAR_BUTTON * k {
             return None;
         }
         Self::ALL
             .into_iter()
-            .find(|b| x >= b.x(k) && x < b.x(k) + SIDEBAR_BUTTON * k)
+            .find(|b| x >= b.x(w, k) && x < b.x(w, k) + SIDEBAR_BUTTON * k)
     }
 }
 
@@ -746,6 +752,8 @@ pub struct PopupView<'a> {
     pub wide: bool,
     pub items: Vec<PaletteItem<'a>>,
     pub selected: usize,
+    /// The row under the mouse.
+    pub hover: Option<usize>,
 }
 
 /// The link editor (Ctrl+K), hung below the line with the link.
@@ -817,6 +825,8 @@ pub struct View {
     pub palette_geom: Option<PaletteGeom>,
     pub link_geom: Option<LinkGeom>,
     pub popup_geom: Option<PaletteGeom>,
+    /// Widths of the explorer and the outline, before the UI scale.
+    pub panel_sizes: (f32, f32),
     /// The text fields on screen, the topmost last, and the caret of the focused one.
     fields: RefCell<Vec<PaintedField>>,
     pub field_caret: Cell<(f32, f32)>,
@@ -941,6 +951,7 @@ impl View {
                 palette_geom: None,
                 link_geom: None,
                 popup_geom: None,
+                panel_sizes: (SIDEBAR_W, OUTLINE_W),
                 fields: RefCell::default(),
                 field_caret: Cell::default(),
                 grid_geom: None,
@@ -1000,7 +1011,40 @@ impl View {
     }
 
     pub fn sidebar_w(&self) -> f32 {
-        (SIDEBAR_W * self.ui()).round()
+        self.panel_w(self.panel_sizes.0)
+    }
+
+    /// The width of a side panel set to `size`, at the UI scale and in the room
+    /// there is.
+    fn panel_w(&self, size: f32) -> f32 {
+        let k = self.ui();
+        let open = (self.explorer as u8 + self.outline as u8).max(1) as f32;
+        let room = ((self.w - DOC_MIN * k) / open).max(100.0 * k);
+        (size * k).min(room).round()
+    }
+
+    /// The panel edge at window point (x, y), to drag: true for the outline's.
+    pub fn panel_edge_at(&self, x: f32, y: f32) -> Option<bool> {
+        if y >= self.h - self.status_h() {
+            return None;
+        }
+        let (e, r) = (self.sidebar_w(), self.right());
+        if self.explorer && x >= e - 4.0 && x < e + 3.0 {
+            Some(false)
+        } else if self.outline && x >= r - 1.0 && x < r + 5.0 {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Moves a panel's edge to window x. Returns whether its width changed.
+    pub fn drag_panel(&mut self, outline: bool, x: f32) -> bool {
+        let w = if outline { self.w - x } else { x };
+        let size = (w / self.ui()).clamp(PANEL_MIN, PANEL_MAX).round();
+        let (e, o) = &mut self.panel_sizes;
+        let panel = if outline { o } else { e };
+        std::mem::replace(panel, size) != size
     }
 
     pub fn sidebar_header_h(&self) -> f32 {
@@ -1017,7 +1061,7 @@ impl View {
     }
 
     pub fn outline_w(&self) -> f32 {
-        (OUTLINE_W * self.ui()).round()
+        self.panel_w(self.panel_sizes.1)
     }
 
     /// Right edge of the editor area.
@@ -1061,6 +1105,18 @@ impl View {
             .floor()
     }
 
+    /// Top of the floating palette.
+    fn palette_top(&self) -> f32 {
+        40.0f32.min(self.h * 0.08).floor()
+    }
+
+    /// Items the floating palette shows at once: fewer in a short window.
+    pub fn palette_rows(&self) -> usize {
+        let (input_h, item_h, pad) = self.palette_metrics();
+        let room = self.h - self.status_h() - self.palette_top() - input_h - 2.0 * pad;
+        ((room / item_h) as usize).clamp(1, PALETTE_ROWS)
+    }
+
     /// Results that fit in the Search in Files panel.
     pub fn search_rows(&self) -> usize {
         let (input_h, item_h, pad) = self.palette_metrics();
@@ -1080,8 +1136,15 @@ impl View {
         let (row_h, pad, bw, gap) = (FIND_ROW_H * k, 4.0 * k, 24.0 * k, 4.0 * k);
         let h = if replace { 2.0 } else { 1.0 } * row_h + 2.0 * pad;
         // Clear of the scrollbar.
-        let right = (self.right() - 16.0 * k).floor();
-        let left = (right - FIND_W * k).max(self.inset() + 8.0 * k).floor();
+        let min_w = 300.0 * k;
+        let right = (self.right() - 16.0 * k)
+            .max((min_w + 8.0).min(self.w - 8.0))
+            .floor();
+        // Over the panels rather than too narrow to use, in a narrow window.
+        let left = (right - FIND_W * k)
+            .max((self.inset() + 8.0 * k).min(right - min_w))
+            .max(4.0)
+            .floor();
         let top = self.header_h();
         let mut v = vec![
             (FindPart::Panel, rect(left, top, right, top + h)),
@@ -3564,18 +3627,28 @@ impl View {
             item_h,
         });
         let label_f = self.format(Family::Ui, 14.0, 400);
-        let hint_f = self.format(Family::Mono, 12.5 * k, 400);
+        // Folders for the note menu; Markdown syntax for the `/` menu.
+        let hint_f = if p.wide {
+            self.format(Family::Ui, 12.5, 400)
+        } else {
+            self.format(Family::Mono, 12.5 * k, 400)
+        };
         unsafe {
             self.paint_panel(rt, rect(left, top, right, bottom));
             let mut y = top + pad;
             for (i, item) in p.items.iter().enumerate() {
-                if i == p.selected {
+                if i == p.selected || p.hover == Some(i) {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: rect(left + pad, y, right - pad, y + item_h),
                         radiusX: 4.0,
                         radiusY: 4.0,
                     };
-                    rt.FillRoundedRectangle(&rr, self.brush(Ink::PaletteSel));
+                    let ink = if i == p.selected {
+                        Ink::PaletteSel
+                    } else {
+                        Ink::TableHeader
+                    };
+                    rt.FillRoundedRectangle(&rr, self.brush(ink));
                 }
                 let wide: Vec<u16> = item.label.encode_utf16().collect();
                 if let Ok(l) =
@@ -3584,6 +3657,7 @@ impl View {
                 {
                     let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    self.trim(&l);
                     for &b in item.matches {
                         let Some(ch) = item.label[b..].chars().next() else {
                             continue;
@@ -3605,12 +3679,7 @@ impl View {
                     let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                     let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    let trim = DWRITE_TRIMMING {
-                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                        delimiter: 0,
-                        delimiterCount: 0,
-                    };
-                    let _ = l.SetTrimming(&trim, None);
+                    self.trim(&l);
                     rt.DrawTextLayout(
                         v2(right - 14.0 * k - hint_w, y),
                         &l,
@@ -3633,7 +3702,7 @@ impl View {
         } else {
             let pw = (self.w - 48.0).clamp(240.0, 600.0 * k);
             let left = ((self.w - pw) / 2.0).floor();
-            let top = 40.0f32.min(self.h * 0.08).floor();
+            let top = self.palette_top();
             let rows = p.items.len().max(1);
             let bottom = top + input_h + pad + rows as f32 * item_h + pad;
             (left, left + pw, top, bottom)
@@ -3719,12 +3788,7 @@ impl View {
                         let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                         let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         // Clip a long detail instead of running over the label.
-                        let trim = DWRITE_TRIMMING {
-                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                            delimiter: 0,
-                            delimiterCount: 0,
-                        };
-                        let _ = l.SetTrimming(&trim, None);
+                        self.trim(&l);
                         rt.DrawTextLayout(
                             v2(right - 16.0 * k - detail_w, y),
                             &l,
@@ -3744,12 +3808,7 @@ impl View {
                 {
                     let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    let trim = DWRITE_TRIMMING {
-                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                        delimiter: 0,
-                        delimiterCount: 0,
-                    };
-                    let _ = l.SetTrimming(&trim, None);
+                    self.trim(&l);
                     for &b in item.matches {
                         let Some(ch) = item.label[b..].chars().next() else {
                             continue;
@@ -3769,18 +3828,10 @@ impl View {
                 y += item_h;
             }
             let (first, total) = p.scrolled;
-            if total > p.items.len() && !p.items.is_empty() {
-                let track = p.items.len() as f32 * item_h;
-                let th = (track * p.items.len() as f32 / total as f32).max(20.0 * k);
-                let max = (total - p.items.len()) as f32;
-                let ty = top + input_h + pad + first as f32 / max * (track - th);
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: rect(right - pad + 1.0, ty, right - 2.0, ty + th),
-                    radiusX: 1.5,
-                    radiusY: 1.5,
-                };
-                rt.FillRoundedRectangle(&rr, self.brush(Ink::Scrollbar));
-            }
+            let y = top + input_h + pad;
+            let track = p.items.len() as f32 * item_h;
+            let (all, at) = (total as f32 * item_h, first as f32 * item_h);
+            self.paint_thumb(rt, right, y, track, all, at);
         }
     }
 
@@ -3797,19 +3848,14 @@ impl View {
             rt.FillRectangle(&rect(w - 1.0, 0.0, w, bottom), self.brush(Ink::Rule));
             self.paint_sidebar_buttons(rt, sb);
             let title: Vec<u16> = sb.title.to_uppercase().encode_utf16().collect();
-            let title_w = SidebarButton::NewFile.x(k) - 18.0 * k;
+            let title_w = SidebarButton::NewFile.x(w, k) - 18.0 * k;
             if let Ok(l) = self
                 .dw
                 .CreateTextLayout(&title, &title_f, title_w, header_h)
             {
                 let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let trim = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                let _ = l.SetTrimming(&trim, None);
+                self.trim(&l);
                 rt.DrawTextLayout(
                     v2(14.0 * k, 0.0),
                     &l,
@@ -3875,12 +3921,7 @@ impl View {
                 {
                     let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    let trim = DWRITE_TRIMMING {
-                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                        delimiter: 0,
-                        delimiterCount: 0,
-                    };
-                    let _ = l.SetTrimming(&trim, None);
+                    self.trim(&l);
                     let ink = if row.cut {
                         Ink::Dim
                     } else if row.current {
@@ -3897,10 +3938,49 @@ impl View {
                 }
             }
             rt.PopAxisAlignedClip();
+            let all = sb.rows.len() as f32 * row_h;
+            self.paint_thumb(rt, w, header_h, bottom - header_h, all, sb.scroll);
         }
     }
 
-    /// One line of panel text: no wrapping, trimmed with an ellipsis-free cut.
+    /// Ends text that does not fit its layout with an ellipsis.
+    fn trim(&self, l: &IDWriteTextLayout) {
+        let trim = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        unsafe {
+            let sign = self.dw.CreateEllipsisTrimmingSign(l).ok();
+            let _ = l.SetTrimming(&trim, sign.as_ref());
+        }
+    }
+
+    /// A thin scrollbar left of x `right`, along `y` to `y + track`, for a list
+    /// `all` high scrolled by `at`. Nothing when it all fits.
+    unsafe fn paint_thumb(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        right: f32,
+        y: f32,
+        track: f32,
+        all: f32,
+        at: f32,
+    ) {
+        if all <= track + 0.5 || track <= 0.0 {
+            return;
+        }
+        let th = (track * track / all).max(20.0 * self.ui()).min(track);
+        let ty = y + at / (all - track) * (track - th);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect(right - 5.0, ty, right - 2.0, ty + th),
+            radiusX: 1.5,
+            radiusY: 1.5,
+        };
+        unsafe { rt.FillRoundedRectangle(&rr, self.brush(Ink::Scrollbar)) };
+    }
+
+    /// One line of panel text: no wrapping, cut with an ellipsis when too long.
     fn panel_text(
         &self,
         text: &str,
@@ -3910,15 +3990,10 @@ impl View {
     ) -> Option<IDWriteTextLayout> {
         let wide: Vec<u16> = text.encode_utf16().collect();
         let l = unsafe { self.dw.CreateTextLayout(&wide, f, w.max(1.0), h) }.ok()?;
-        let trim = DWRITE_TRIMMING {
-            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-            delimiter: 0,
-            delimiterCount: 0,
-        };
         unsafe {
             let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = l.SetTrimming(&trim, None);
+            self.trim(&l);
         }
         Some(l)
     }
@@ -4064,9 +4139,12 @@ impl View {
                     );
                 }
             }
+            let mut rows = o.items.len().max(1);
             if !o.backlinks.is_empty() {
-                let first = o.items.len().max(1);
-                let y = header_h + first as f32 * row_h - o.scroll;
+                let first = rows;
+                rows += 1 + o.backlinks.len();
+                // A little lower than its row, clear of the last heading.
+                let y = header_h + first as f32 * row_h - o.scroll + 5.0 * k;
                 rt.FillRectangle(&rect(x0 + 1.0, y, self.w, y + 1.0), self.brush(Ink::Rule));
                 let title = format!("BACKLINKS ({})", o.backlinks.len());
                 if let Some(l) = self.panel_text(&title, &title_f, w - 28.0 * k, row_h) {
@@ -4116,6 +4194,8 @@ impl View {
                 }
             }
             rt.PopAxisAlignedClip();
+            let all = rows as f32 * row_h;
+            self.paint_thumb(rt, self.w, header_h, bottom - header_h, all, o.scroll);
         }
     }
 
@@ -4130,7 +4210,7 @@ impl View {
             rt.DrawLine(p(a), p(b), self.brush(ink), 1.2 * k, None);
         };
         for b in SidebarButton::ALL {
-            let (x, y) = (b.x(k), top);
+            let (x, y) = (b.x(self.sidebar_w(), k), top);
             let on = b == SidebarButton::NotesOnly && sb.notes_only;
             if sb.hover_button == Some(b) || on {
                 let rr = D2D1_ROUNDED_RECT {
