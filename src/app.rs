@@ -1,9 +1,10 @@
 //! Editor state and input handling.
 
-mod folder;
-mod link;
 #[cfg(test)]
 mod chaos;
+mod folder;
+mod input;
+mod link;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,13 +27,14 @@ use crate::options::{Prefs, RenderOptions};
 use crate::palette::{Command, Mode, Palette, Target};
 use crate::platform;
 use crate::render::{
-    FindPart, FindView, HeaderView, OutlineView, PaletteItem, PaletteView, PopupView,
-    SidebarButton, Status, TableUi, View, ViewMode,
+    FieldId, FieldView, FindPart, FindView, HeaderView, OutlineView, PaletteItem, PaletteView,
+    PopupView, SidebarButton, Status, TableUi, View, ViewMode,
 };
 use crate::settings::Settings;
 use crate::slash::{self, SlashCmd};
 use crate::spell;
 use crate::table::{self, Grid, TableCmd};
+use crate::textfield::TextField;
 use crate::theme::{self, Theme};
 use crate::workspace::{self, Entry, FolderSettings, NoteLink};
 
@@ -56,7 +58,7 @@ fn clamp_zoom(z: f32) -> f32 {
 #[derive(Clone, Copy, PartialEq)]
 enum PromptKind {
     Find,
-    /// Find with a replacement: `text` is the field being edited, `other` the other.
+    /// Find with a replacement: `input` is the field being edited, `other` the other.
     Replace,
     GoTo,
     /// A text folder setting, such as the daily notes folder (`Prompt::path` is the
@@ -66,18 +68,25 @@ enum PromptKind {
 
 struct Prompt {
     kind: PromptKind,
-    text: String,
-    cur: usize,
+    input: TextField,
     origin: (Pos, Pos, f32),
     /// The folder a folder setting's prompt acts on.
     path: Option<PathBuf>,
     /// False while a find prompt stays open but the keyboard is in the
     /// document or explorer (after a click there).
     focused: bool,
-    /// Replace prompt: the field not being edited, and whether `text` is the
+    /// Replace prompt: the field not being edited, and whether `input` is the
     /// replacement.
-    other: String,
+    other: TextField,
     in_replace: bool,
+}
+
+impl Prompt {
+    /// Replace prompt: edits the other field.
+    fn switch_field(&mut self) {
+        std::mem::swap(&mut self.input, &mut self.other);
+        self.in_replace = !self.in_replace;
+    }
 }
 
 impl PromptKind {
@@ -199,6 +208,8 @@ enum Drag {
     Word(Pos, Pos),
     Line(usize),
     Scrollbar(f32),
+    /// Selecting in a text field, from this byte range (a word, or empty).
+    Field(FieldId, usize, usize),
 }
 
 pub struct App {
@@ -237,6 +248,8 @@ pub struct App {
     /// True while the saved placement is applied, so a DPI change keeps the saved size.
     pub restoring_placement: bool,
     palette: Option<Palette>,
+    /// The palette row under the mouse, counted from the first visible one.
+    palette_hover: Option<usize>,
     /// Folded headings of the open file (`.0`), each as its text and which heading
     /// with that text it is, so folds stay on their heading as lines move.
     folds: (Option<PathBuf>, Vec<(String, usize)>),
@@ -424,6 +437,7 @@ impl App {
             last_title: String::new(),
             untitled_name: "Untitled",
             palette: None,
+            palette_hover: None,
             heading_origin: None,
             folds: (None, Vec::new()),
             search_origin: None,
@@ -696,9 +710,11 @@ impl App {
         self.clamp_scroll();
     }
 
-    fn update_ime(&self) {
-        let Some((x, y, _)) = self.view.caret_rect(self.cursor) else {
-            return;
+    pub fn update_ime(&self) {
+        let (x, y) = match (self.active_field(), self.view.caret_rect(self.cursor)) {
+            (Some(_), _) => self.view.field_caret.get(),
+            (None, Some((x, y, _))) => (x, y - self.scroll + self.view.header_h()),
+            _ => return,
         };
         let k = self.view.dpi / 96.0;
         unsafe {
@@ -708,7 +724,7 @@ impl App {
                     dwStyle: CFS_POINT,
                     ptCurrentPos: POINT {
                         x: (x * k) as i32,
-                        y: ((y - self.scroll + self.view.header_h()) * k) as i32,
+                        y: (y * k) as i32,
                     },
                     rcArea: RECT::default(),
                 };
@@ -958,22 +974,10 @@ impl App {
             return;
         }
         self.cells = None;
-        if let Some(p) = &mut self.palette {
-            p.insert(&s);
-            self.palette_changed();
-            // A new query shows where the editor was until a result is picked again.
-            self.show_search_origin();
-            return;
-        }
-        if self.link_edit.is_some() {
-            return self.link_char(&s);
-        }
-        if let Some(p) = &mut self.prompt
-            && p.focused
-        {
-            p.text.insert_str(p.cur, &s);
-            p.cur += s.len();
-            self.prompt_changed();
+        if let Some(id) = self.active_field() {
+            if self.field_mut(id).is_some_and(|f| f.insert(&s)) {
+                self.field_edited(id);
+            }
             return;
         }
         if self.tree_focus || self.read_only() {
@@ -1025,7 +1029,7 @@ impl App {
             if alt {
                 return false;
             }
-            self.link_key(key, ctrl);
+            self.link_key(key, ctrl, shift);
             return true;
         }
         if self.prompt_focused() {
@@ -2504,31 +2508,30 @@ impl App {
         }
         self.prompt = Some(Prompt {
             kind,
-            cur: text.len(),
-            text,
+            // Selected, so typing starts a new search.
+            input: TextField::selected(text),
             origin: (self.anchor, self.cursor, self.scroll),
             path: None,
             focused: true,
-            other: self.replace_query.clone(),
+            other: TextField::new(self.replace_query.as_str()),
             in_replace: false,
         });
-        self.invalidate();
+        self.show_caret();
     }
 
-    /// A rename / new-item prompt for `path`, starting with `text` (caret at `cur`).
-    fn open_path_prompt(&mut self, kind: PromptKind, path: PathBuf, text: String, cur: usize) {
+    /// A folder setting's prompt for the folder `path`, starting with `text`.
+    fn open_path_prompt(&mut self, kind: PromptKind, path: PathBuf, text: String) {
         self.slash = None;
         self.prompt = Some(Prompt {
             kind,
-            cur,
-            text,
+            input: TextField::selected(text),
             origin: (self.anchor, self.cursor, self.scroll),
             path: Some(path),
             focused: true,
-            other: String::new(),
+            other: TextField::default(),
             in_replace: false,
         });
-        self.invalidate();
+        self.show_caret();
     }
 
     /// Whether the prompt has the keyboard.
@@ -2541,16 +2544,21 @@ impl App {
     /// status bar closes it. Returns true when the click was taken.
     fn prompt_click(&mut self, x: f32, y: f32) -> bool {
         let on_status = y >= self.view.h - self.view.status_h();
+        let on_field = self.view.field_at(x, y) == Some(FieldId::Status);
         let Some(p) = &mut self.prompt else {
             return false;
         };
+        if on_field && !p.kind.finds() {
+            self.field_click(FieldId::Status, x, y);
+            return true;
+        }
         if p.path.is_some() {
             return false;
         }
         if p.kind.finds() {
             let replace = p.kind == PromptKind::Replace;
             if let Some(part) = self.view.find_part_at(replace, x, y) {
-                self.find_widget_click(part);
+                self.find_widget_click(part, x, y);
                 return true;
             }
             p.focused = false;
@@ -2563,32 +2571,21 @@ impl App {
         false
     }
 
-    /// A click on a part of the find widget.
-    fn find_widget_click(&mut self, part: FindPart) {
-        let (anchor, cursor, scroll) = (self.anchor, self.cursor, self.scroll);
-        let Some(p) = &mut self.prompt else { return };
-        if !p.focused {
-            // Searching resumes from wherever the caret is now.
-            p.focused = true;
-            p.cur = p.text.len();
-            p.origin = (anchor, cursor, scroll);
-        }
-        // Puts the keyboard in the find field, or the replacement field.
-        let field = |p: &mut Prompt, replace: bool| {
-            if p.in_replace != replace {
-                std::mem::swap(&mut p.text, &mut p.other);
-                p.in_replace = replace;
-            }
-            p.cur = p.text.len();
+    /// A click on a part of the find widget, at (x, y).
+    fn find_widget_click(&mut self, part: FindPart, x: f32, y: f32) {
+        // The replacement keeps the keyboard, except when the find field takes it.
+        let id = match (part, &self.prompt) {
+            (FindPart::Find | FindPart::Toggle, _) => FieldId::Find,
+            (FindPart::Replace, _) => FieldId::Replace,
+            (_, Some(p)) if p.in_replace => FieldId::Replace,
+            _ => FieldId::Find,
         };
+        self.focus_prompt_field(id);
+        let Some(p) = &mut self.prompt else { return };
         match part {
-            FindPart::Toggle if p.kind == PromptKind::Replace => {
-                field(p, false);
-                p.kind = PromptKind::Find;
-            }
+            FindPart::Toggle if p.kind == PromptKind::Replace => p.kind = PromptKind::Find,
             FindPart::Toggle => p.kind = PromptKind::Replace,
-            FindPart::Find => field(p, false),
-            FindPart::Replace => field(p, true),
+            FindPart::Find | FindPart::Replace => self.field_click(id, x, y),
             FindPart::Prev => self.find_next(false),
             FindPart::Next => self.find_next(true),
             FindPart::Close => self.prompt = None,
@@ -2596,7 +2593,7 @@ impl App {
             FindPart::ReplaceAll => self.replace_all(),
             FindPart::Panel | FindPart::Count => {}
         }
-        self.invalidate();
+        self.show_caret();
     }
 
     /// Matches of the find query, kept until the document or query changes.
@@ -2611,16 +2608,50 @@ impl App {
     fn prompt_changed(&mut self) {
         let Some(p) = &self.prompt else { return };
         if p.kind == PromptKind::Replace && p.in_replace {
-            self.replace_query = p.text.clone();
+            self.replace_query = p.input.text().to_string();
         } else if p.kind.finds() {
-            self.find_query = p.text.clone();
+            self.find_query = p.input.text().to_string();
             let (a, c, _) = p.origin;
             // Clamped: the file may have been reloaded shorter since the prompt opened.
             let start = self.doc.clamp(a.min(c));
             self.anchor = start;
             self.cursor = start;
             self.find(true);
+        } else if p.kind == PromptKind::GoTo {
+            // Shows the line while it is typed; Escape goes back.
+            match self.go_to_target() {
+                Some(l) => {
+                    self.set_sel(l, l);
+                    self.changed(false);
+                    self.center_caret();
+                }
+                None => self.prompt_back(),
+            }
         }
+        self.invalidate();
+    }
+
+    /// The place typed in the go-to-line prompt: a line, or `line:column`.
+    fn go_to_target(&self) -> Option<Pos> {
+        let mut parts = self.prompt.as_ref()?.input.text().split([':', ',']);
+        let line: usize = parts.next()?.trim().parse().ok().filter(|&n| n > 0)?;
+        let l = (line - 1).min(self.doc.lines.len() - 1);
+        let col: usize = parts
+            .next()
+            .and_then(|c| c.trim().parse().ok())
+            .unwrap_or(1);
+        let text = &self.doc.lines[l];
+        let at = text.char_indices().nth(col.max(1) - 1);
+        Some(Pos::new(l, at.map_or(text.len(), |c| c.0)))
+    }
+
+    /// Goes back to where the prompt was opened.
+    fn prompt_back(&mut self) {
+        let Some(p) = &self.prompt else { return };
+        let (a, c, scroll) = p.origin;
+        self.set_sel(a, c);
+        self.scroll = scroll;
+        self.clamp_scroll();
         self.invalidate();
     }
 
@@ -2646,72 +2677,37 @@ impl App {
         let p = self.prompt.as_mut().unwrap();
         match key {
             VK_ESCAPE => {
-                let p = self.prompt.take().unwrap();
                 if p.kind == PromptKind::GoTo {
-                    self.set_sel(p.origin.0, p.origin.1);
-                    self.scroll = p.origin.2;
+                    self.prompt_back();
                 }
-                self.invalidate();
+                self.prompt = None;
             }
             VK_RETURN if p.kind == PromptKind::Replace && ctrl => self.replace_all(),
             VK_RETURN if p.kind == PromptKind::Replace && p.in_replace && !shift => {
                 self.replace_one()
             }
             VK_TAB if p.kind == PromptKind::Replace => {
-                std::mem::swap(&mut p.text, &mut p.other);
-                p.in_replace = !p.in_replace;
-                p.cur = p.text.len();
+                p.switch_field();
+                p.input.select_all();
             }
             VK_RETURN => match p.kind {
                 PromptKind::Find | PromptKind::Replace => self.find_next(!shift),
                 PromptKind::GoTo => {
-                    let n: usize = p.text.trim().parse().unwrap_or(0);
+                    // The caret is already there, from typing it.
                     self.prompt = None;
-                    if n > 0 {
-                        let l = (n - 1).min(self.doc.lines.len() - 1);
-                        self.set_sel(Pos::new(l, 0), Pos::new(l, 0));
-                    }
                     self.changed(false);
                 }
                 kind => {
                     let p = self.prompt.take().unwrap();
-                    self.path_prompt_done(kind, &p.text);
+                    self.path_prompt_done(kind, p.input.text());
                 }
             },
-            VK_BACK => {
-                if p.cur > 0 {
-                    let s = doc::prev_boundary(&p.text, p.cur);
-                    p.text.replace_range(s..p.cur, "");
-                    p.cur = s;
-                    self.prompt_changed();
-                }
-            }
-            VK_DELETE => {
-                if p.cur < p.text.len() {
-                    let e = doc::next_boundary(&p.text, p.cur);
-                    p.text.replace_range(p.cur..e, "");
-                    self.prompt_changed();
-                }
-            }
-            VK_LEFT => p.cur = doc::prev_boundary(&p.text, p.cur),
-            VK_RIGHT => p.cur = doc::next_boundary(&p.text, p.cur),
-            VK_HOME => p.cur = 0,
-            VK_END => p.cur = p.text.len(),
-            VK_V if ctrl => {
-                if let Some(t) = platform::get_clipboard(self.hwnd) {
-                    let t = t.lines().next().unwrap_or("").to_string();
-                    p.text.insert_str(p.cur, &t);
-                    p.cur += t.len();
-                    self.prompt_changed();
-                }
-            }
             VK_F | VK_H if ctrl && p.kind.finds() => {
                 // Ctrl+F / Ctrl+H switch between find and replace, keeping the query.
                 if p.in_replace {
-                    std::mem::swap(&mut p.text, &mut p.other);
-                    p.in_replace = false;
-                    p.cur = p.text.len();
+                    p.switch_field();
                 }
+                p.input.select_all();
                 p.kind = if key == VK_F {
                     PromptKind::Find
                 } else {
@@ -2719,9 +2715,9 @@ impl App {
                 };
             }
             VK_F | VK_G if ctrl => {}
-            _ => return ctrl && !matches!(key, VK_F3),
+            _ => return self.field_key(key, ctrl, shift) || (ctrl && key != VK_F3),
         }
-        self.invalidate();
+        self.show_caret();
         true
     }
 
@@ -3308,14 +3304,28 @@ impl App {
     /// Right-click: copy the code or link under the mouse, or in a table, place the
     /// caret in the cell and show the table menu.
     pub fn on_right_click(&mut self, x: i32, y: i32) {
+        let (dx, dy) = self.to_dip(x, y);
+        let field = self.view.field_at(dx, dy);
         if self.palette.is_some() {
+            if field == Some(FieldId::Palette) {
+                self.field_menu(FieldId::Palette, dx, x, y);
+            }
+            return;
+        }
+        if let Some(id) = field {
+            match &mut self.link_edit {
+                Some(e) => e.set_active(id),
+                None => self.focus_prompt_field(id),
+            }
+            return self.field_menu(id, dx, x, y);
+        }
+        if self.over_popup(dx, dy) {
             return;
         }
         self.slash = None;
         if self.link_edit.take().is_some() {
             self.invalidate();
         }
-        let (dx, dy) = self.to_dip(x, y);
         if self.over_explorer(dx, dy) {
             return self.tree_right_click(dy, x, y);
         }
@@ -3334,16 +3344,31 @@ impl App {
         if self.spell_menu(p, x, y) || self.copy_code(p) || self.copy_link(hit.link) {
             return;
         }
-        if self.cell_at(p).is_none() {
-            return;
-        }
+        // A click off the selection moves the caret there first.
         let (a, b) = self.sel();
         if a == b || p < a || p > b {
             self.set_sel(p, p);
             self.changed(false);
         }
+        if self.cell_at(p).is_none() {
+            return self.edit_menu(x, y);
+        }
         self.ensure_layout();
         self.table_menu(x, y);
+    }
+
+    /// The document's menu, at client pixel (x, y): cut, copy, paste, select all.
+    fn edit_menu(&mut self, x: i32, y: i32) {
+        let some = self.anchor != self.cursor;
+        let write = !self.read_only();
+        let items = input::edit_menu(some && write, some, write, true);
+        match platform::popup_menu(self.hwnd, &items, x, y) {
+            Some(input::MENU_CUT) => self.copy(true),
+            Some(input::MENU_COPY) => self.copy(false),
+            Some(input::MENU_PASTE) => self.paste(),
+            Some(input::MENU_ALL) => self.run_action(Action::SelectAll),
+            _ => {}
+        }
     }
 
     /// While dragging from inside a table cell, the selection stays in that cell;
@@ -3656,7 +3681,8 @@ impl App {
         self.prompt = None;
         self.slash = None;
         self.palette = Some(p);
-        self.invalidate();
+        self.palette_hover = None;
+        self.show_caret();
     }
 
     /// Closes the palette; a cancelled font picker restores the previous font.
@@ -3759,7 +3785,7 @@ impl App {
     fn palette_changed(&mut self) {
         if let Some(p) = &self.palette
             && p.mode == Mode::Files
-            && let Some(rest) = p.query.strip_prefix('@')
+            && let Some(rest) = p.query().strip_prefix('@')
         {
             let rest = rest.to_string();
             self.palette = None;
@@ -3795,7 +3821,9 @@ impl App {
         let Some(p) = &mut self.palette else { return };
         let page = p.rows() as isize;
         // In the options list, Left/Right change the selected value.
+        // (Ctrl+arrows move in the query.)
         if p.mode == Mode::Options
+            && !ctrl
             && matches!(key, VK_LEFT | VK_RIGHT)
             && let Some(Target::Option(opt)) = p.selected().map(|i| i.target.clone())
         {
@@ -3803,6 +3831,7 @@ impl App {
             return self.change_options(|o| opt.adjust(o, steps));
         }
         if p.mode == Mode::FolderSettings
+            && !ctrl
             && matches!(key, VK_LEFT | VK_RIGHT)
             && let Some(Target::FolderOpt(opt)) = p.selected().map(|i| i.target.clone())
         {
@@ -3810,6 +3839,7 @@ impl App {
             return self.change_folder_settings(|f| opt.adjust(f, steps));
         }
         if p.mode == Mode::Preferences
+            && !ctrl
             && matches!(key, VK_LEFT | VK_RIGHT)
             && let Some(Target::Pref(pref)) = p.selected().map(|i| i.target.clone())
         {
@@ -3832,7 +3862,7 @@ impl App {
         let search = p.mode == Mode::Search;
         match key {
             // The first Escape clears the search, the next closes it.
-            VK_ESCAPE if search && !p.query.is_empty() => p.clear(),
+            VK_ESCAPE if search && !p.query().is_empty() => p.clear(),
             VK_ESCAPE => return self.close_palette(true),
             VK_RETURN => return self.palette_accept(),
             VK_TAB if p.mode.picks_path() => p.save_complete(),
@@ -3842,18 +3872,10 @@ impl App {
             VK_NEXT => p.move_by(page),
             VK_HOME if ctrl => p.move_by(-(isize::MAX / 2)),
             VK_END if ctrl => p.move_by(isize::MAX / 2),
-            VK_HOME => p.home(),
-            VK_END => p.end(),
-            VK_LEFT => p.left(),
-            VK_RIGHT => p.right(),
-            VK_BACK => p.backspace(ctrl),
-            VK_DELETE => p.delete(),
-            VK_V if ctrl => {
-                if let Some(t) = platform::get_clipboard(self.hwnd) {
-                    p.insert(t.lines().next().unwrap_or(""));
-                }
+            _ => {
+                self.field_key(key, ctrl, shift);
+                return;
             }
-            _ => return,
         }
         self.palette_changed();
         // Moving through search results shows each one in the editor; changing the
@@ -3862,7 +3884,7 @@ impl App {
             match key {
                 VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => self.preview_match(),
                 VK_HOME | VK_END if ctrl => self.preview_match(),
-                VK_ESCAPE | VK_BACK | VK_DELETE | VK_V => self.show_search_origin(),
+                VK_ESCAPE => self.show_search_origin(),
                 _ => {}
             }
         }
@@ -4036,13 +4058,20 @@ impl App {
 
     /// Handles a click while the palette is open: pick an item, or close when outside.
     fn palette_click(&mut self, x: f32, y: f32) {
+        if self.view.field_at(x, y) == Some(FieldId::Palette) {
+            return self.field_click(FieldId::Palette, x, y);
+        }
         match self.view.palette_geom {
             Some(g) if x >= g.left && x <= g.right && y >= g.top && y <= g.bottom => {
                 if y >= g.items_top
                     && let Some(p) = &mut self.palette
                 {
-                    p.select_visible(((y - g.items_top) / g.item_h) as usize);
-                    self.palette_accept();
+                    let row = ((y - g.items_top) / g.item_h) as usize;
+                    // Not on the padding, or the space below the last result.
+                    if row < p.visible().0.len() {
+                        p.select_visible(row);
+                        self.palette_accept();
+                    }
                 }
             }
             // A click in the editor below the search panel keeps the result it shows.
@@ -4133,6 +4162,8 @@ impl App {
         self.update_spelling();
         let outline_current = self.outline_state();
         let (a, b) = self.sel();
+        let find_count = self.update_find_hits();
+        let blink = self.caret_on && self.focused;
         let status_left;
         let status_right;
         let prompt_text;
@@ -4181,25 +4212,25 @@ impl App {
                 "Ln {}, Col {col}     {words}     {eol}",
                 self.cursor.line + 1
             );
+            // Find prompts show in the find widget instead.
             prompt_text = self.prompt.as_ref().filter(|p| !p.kind.finds()).map(|p| {
                 let label = match p.kind {
-                    // Find prompts were left out: they show in the find widget.
-                    PromptKind::Find | PromptKind::Replace | PromptKind::GoTo => "Go to line: ",
+                    PromptKind::Find | PromptKind::Replace | PromptKind::GoTo => {
+                        &format!("Go to line (1\u{2013}{}): ", self.doc.lines.len())
+                    }
                     PromptKind::FolderText(workspace::FolderOpt::DailyTemplate) => {
                         "Daily note template (a note in the folder, empty for none): "
                     }
                     PromptKind::FolderText(_) => "Daily notes folder (empty for the top folder): ",
                 };
-                let cur = p.focused.then_some(label.len() + p.cur);
-                (format!("{label}{}", p.text), cur)
+                (label.to_string(), FieldView::new(&p.input, true, blink))
             });
         }
-        let find_count = self.update_find_hits();
         let status = Status {
             left: &status_left,
             right: &status_right,
             mode: self.mode.label(),
-            prompt: prompt_text.as_ref().map(|(t, c)| (t.as_str(), *c)),
+            prompt: prompt_text.as_ref().map(|(t, f)| (t.as_str(), *f)),
         };
         let caret = self.caret_on
             && self.focused
@@ -4211,8 +4242,9 @@ impl App {
         let palette = self.palette.as_ref().map(|p| {
             let (rows, selected) = p.visible();
             PaletteView {
-                query: &p.query,
-                cur: p.cur,
+                query: FieldView::new(&p.input, true, blink),
+                scrolled: p.extent(),
+                hover: self.palette_hover,
                 placeholder: p.placeholder(),
                 empty: p.empty_text(),
                 docked: p.mode == Mode::Search,
@@ -4331,14 +4363,14 @@ impl App {
         });
         let find = self.prompt.as_ref().filter(|p| p.kind.finds()).map(|p| {
             let (find, repl) = if p.in_replace {
-                (&p.other, &p.text)
+                (&p.other, &p.input)
             } else {
-                (&p.text, &p.other)
+                (&p.input, &p.other)
             };
             FindView {
-                find,
-                replace: (p.kind == PromptKind::Replace).then_some(repl.as_str()),
-                caret: p.focused.then_some((p.in_replace, p.cur)),
+                find: FieldView::new(find, p.focused && !p.in_replace, blink),
+                replace: (p.kind == PromptKind::Replace)
+                    .then(|| FieldView::new(repl, p.focused && p.in_replace, blink)),
                 count: &find_count.0,
                 no_match: find_count.1,
             }
@@ -4355,7 +4387,7 @@ impl App {
             &status,
             palette.as_ref(),
             popup.as_ref(),
-            self.link_edit.as_ref().map(|e| e.view()).as_ref(),
+            self.link_edit.as_ref().map(|e| e.view(blink)).as_ref(),
             self.mouse.filter(|_| self.palette.is_none()),
             sidebar.as_ref(),
             &header,
@@ -4461,15 +4493,7 @@ impl App {
             self.drag_scrollbar(dy);
             return;
         }
-        let now = unsafe { GetMessageTime() } as u32;
-        let (t, lx, ly, n) = self.last_click;
-        let dbl = unsafe { GetDoubleClickTime() };
-        let count = if now.wrapping_sub(t) <= dbl && (lx - x).abs() < 5 && (ly - y).abs() < 5 {
-            n % 3 + 1
-        } else {
-            1
-        };
-        self.last_click = (now, x, y, count);
+        let count = self.click_count(x, y);
 
         let infos = self.infos.clone();
         let hit = self.view.hit(&self.doc.lines, &infos, dx, dy + self.scroll);
@@ -4535,6 +4559,21 @@ impl App {
         self.changed(false);
     }
 
+    /// Counts a click at a client point (pixels): 2 for a double click, 3 for a
+    /// triple click, then 1 again.
+    fn click_count(&mut self, x: i32, y: i32) -> u32 {
+        let now = unsafe { GetMessageTime() } as u32;
+        let (t, lx, ly, n) = self.last_click;
+        let dbl = unsafe { GetDoubleClickTime() };
+        let count = if now.wrapping_sub(t) <= dbl && (lx - x).abs() < 5 && (ly - y).abs() < 5 {
+            n % 3 + 1
+        } else {
+            1
+        };
+        self.last_click = (now, x, y, count);
+        count
+    }
+
     fn drag_scrollbar(&mut self, dy: f32) {
         let Drag::Scrollbar(off) = self.drag else {
             return;
@@ -4558,6 +4597,7 @@ impl App {
                 self.hover(dx, dy);
             }
             Drag::Scrollbar(_) => self.drag_scrollbar(dy - self.view.header_h()),
+            Drag::Field(id, s, e) => self.field_drag(id, s..e, dx),
             drag => {
                 let dy = dy - self.view.header_h();
                 let vh = self.view_h();
@@ -4655,6 +4695,14 @@ impl App {
             self.invalidate();
         }
         self.command_hover(x, y);
+        let row = self.view.palette_geom.and_then(|g| {
+            let inside = x >= g.left && x <= g.right && y >= g.items_top && y <= g.bottom;
+            inside.then_some(((y - g.items_top) / g.item_h) as usize)
+        });
+        if row != self.palette_hover {
+            self.palette_hover = row;
+            self.invalidate();
+        }
         let doc_y = y - self.view.header_h() + self.scroll;
         let state = (
             self.view.near_grid(x, doc_y),
@@ -4670,6 +4718,9 @@ impl App {
     pub fn on_mouse_leave(&mut self) {
         self.tracking_leave = false;
         self.mouse = None;
+        if self.palette_hover.take().is_some() {
+            self.invalidate();
+        }
         if std::mem::take(&mut self.view.mode_hover) {
             self.invalidate();
         }
@@ -4740,6 +4791,12 @@ impl App {
         if self.view.over_mode(dx, dy) {
             return IDC_HAND;
         }
+        let field = self.view.field_at(dx, dy);
+        if matches!(self.drag, Drag::Field(..))
+            || field.is_some_and(|f| self.palette.is_none() || f == FieldId::Palette)
+        {
+            return IDC_IBEAM;
+        }
         if !self.is_text_area(x, y) {
             return IDC_ARROW;
         }
@@ -4758,19 +4815,34 @@ impl App {
     /// Whether the I-beam cursor applies at this client point (pixels).
     fn is_text_area(&self, x: i32, y: i32) -> bool {
         let (dx, dy) = self.to_dip(x, y);
-        let over_palette = self.palette.is_some()
-            && self
-                .view
-                .palette_geom
-                .is_some_and(|g| dx >= g.left && dx <= g.right && dy >= g.top && dy <= g.bottom);
         let head = self.view.header_h();
         let over_table_ui = self.view.table_ui_at(dx, dy - head + self.scroll).is_some();
-        !over_palette
+        self.palette.is_none()
+            && !self.over_popup(dx, dy)
             && !over_table_ui
             && !self.over_explorer(dx, dy)
             && dy >= head
             && dy < head + self.view_h()
             && dx < self.view.right() - 12.0
+    }
+
+    /// Whether a client point (DIPs) is over the find widget, link editor or menu
+    /// floating above the document.
+    fn over_popup(&self, x: f32, y: f32) -> bool {
+        let find = self.prompt.as_ref().is_some_and(|p| {
+            let replace = p.kind == PromptKind::Replace;
+            p.kind.finds() && self.view.find_part_at(replace, x, y).is_some()
+        });
+        let link = self.link_edit.is_some()
+            && self.view.link_geom.is_some_and(|g| {
+                let r = g.panel;
+                x >= r.left && x < r.right && y >= r.top && y < r.bottom
+            });
+        let menu = self
+            .view
+            .popup_geom
+            .is_some_and(|g| x >= g.left && x < g.right && y >= g.top && y < g.bottom);
+        find || link || menu
     }
 
     /// Whether a client point (DIPs) is over the outline panel.
@@ -5768,8 +5840,7 @@ mod tests {
 
     #[test]
     fn go_to_heading_survives_the_file_shrinking_and_closes_on_back() {
-        let root =
-            std::env::temp_dir().join(format!("quillnotes-headings-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("quillnotes-headings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let (first, second) = (root.join("a.md"), root.join("b.md"));
@@ -5930,7 +6001,7 @@ mod tests {
         a.go_to_heading("c");
         a.palette_key(VK_RETURN, false, false);
         assert_eq!(a.cursor, Pos::new(4, 3));
-        a.open_palette(Palette::files(Path::new("."), &[], None));
+        a.open_palette(Palette::files(Path::new("."), &[], None, &[]));
         a.on_char('@' as u16);
         a.on_char('a' as u16);
         assert_eq!(selected(&a), Target::Heading(0));

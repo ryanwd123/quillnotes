@@ -4,7 +4,7 @@
 //! their Markdown source with delimiters dimmed; all other lines are rendered
 //! with delimiters hidden and block syntax drawn as decorations.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -26,6 +26,7 @@ use crate::markdown::{self, Align, Kind, LineInfo, Style};
 use crate::options::{PopupStyle, RenderOptions, num};
 use crate::platform;
 use crate::table;
+use crate::textfield::TextField;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ink {
@@ -668,10 +669,53 @@ pub struct PaletteItem<'a> {
     pub font: Option<&'a str>,
 }
 
+/// A text field outside the document.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FieldId {
+    Find,
+    Replace,
+    Palette,
+    LinkText,
+    LinkUrl,
+    /// The status bar's prompt.
+    Status,
+}
+
+/// A text field to draw.
+#[derive(Clone, Copy)]
+pub struct FieldView<'a> {
+    field: &'a TextField,
+    /// It has the keyboard, so its selection shows.
+    focused: bool,
+    /// The caret shows (it blinks).
+    caret: bool,
+}
+
+impl<'a> FieldView<'a> {
+    pub fn new(field: &'a TextField, focused: bool, blink: bool) -> Self {
+        FieldView {
+            field,
+            focused,
+            caret: focused && blink,
+        }
+    }
+}
+
+/// A text field as last painted, for mouse hit-testing.
+struct PaintedField {
+    id: FieldId,
+    rect: D2D_RECT_F,
+    /// Where its text starts, scrolled.
+    x: f32,
+    layout: IDWriteTextLayout,
+}
+
 pub struct PaletteView<'a> {
-    pub query: &'a str,
-    /// Caret byte offset in `query`.
-    pub cur: usize,
+    pub query: FieldView<'a>,
+    /// The first visible item and the number of items, for the scrollbar.
+    pub scrolled: (usize, usize),
+    /// The visible row under the mouse.
+    pub hover: Option<usize>,
     pub placeholder: &'a str,
     /// The visible slice of items.
     pub items: Vec<PaletteItem<'a>>,
@@ -708,10 +752,8 @@ pub struct PopupView<'a> {
 pub struct LinkView<'a> {
     /// Where it hangs from: the link's start, or the caret.
     pub at: Pos,
-    pub text: &'a str,
-    pub url: &'a str,
-    /// The field with the keyboard (true for the URL) and its caret.
-    pub caret: (bool, usize),
+    pub text: FieldView<'a>,
+    pub url: FieldView<'a>,
 }
 
 /// Where the link editor was last drawn: the panel and its text and URL fields.
@@ -727,11 +769,9 @@ pub const PALETTE_ROWS: usize = 10;
 
 /// The find widget at the top right of the editor area.
 pub struct FindView<'a> {
-    pub find: &'a str,
+    pub find: FieldView<'a>,
     /// The replacement, while replacing.
-    pub replace: Option<&'a str>,
-    /// The field with the keyboard (true for the replacement) and its caret.
-    pub caret: Option<(bool, usize)>,
+    pub replace: Option<FieldView<'a>>,
     /// "2 of 5", "No results", ...
     pub count: &'a str,
     pub no_match: bool,
@@ -758,8 +798,8 @@ pub struct Status<'a> {
     pub right: &'a str,
     /// The view mode, shown last on the right; a click on it changes the mode.
     pub mode: &'a str,
-    /// Prompt text and its caret byte offset, `None` while it lacks the keyboard.
-    pub prompt: Option<(&'a str, Option<usize>)>,
+    /// A prompt shown in place of `left`: its label and field.
+    pub prompt: Option<(&'a str, FieldView<'a>)>,
 }
 
 pub struct View {
@@ -777,6 +817,9 @@ pub struct View {
     pub palette_geom: Option<PaletteGeom>,
     pub link_geom: Option<LinkGeom>,
     pub popup_geom: Option<PaletteGeom>,
+    /// The text fields on screen, the topmost last, and the caret of the focused one.
+    fields: RefCell<Vec<PaintedField>>,
+    pub field_caret: Cell<(f32, f32)>,
     pub grid_geom: Option<TableGeom>,
     /// Where dragged files would be inserted.
     pub drop_caret: Option<Pos>,
@@ -898,6 +941,8 @@ impl View {
                 palette_geom: None,
                 link_geom: None,
                 popup_geom: None,
+                fields: RefCell::default(),
+                field_caret: Cell::default(),
                 grid_geom: None,
                 cell_sel: None,
                 drop_caret: None,
@@ -2701,6 +2746,7 @@ impl View {
                 rt.FillRoundedRectangle(&rr, self.brush(Ink::Scrollbar));
             }
 
+            self.fields.get_mut().clear();
             self.paint_header(&rt, header);
             if let Some(sb) = sidebar {
                 self.paint_sidebar(&rt, sb);
@@ -3165,13 +3211,11 @@ impl View {
                     }
                     FindPart::Find | FindPart::Replace => {
                         let in_replace = part == FindPart::Replace;
-                        let (text, empty) = if in_replace {
-                            (f.replace.unwrap_or(""), "Replace")
-                        } else {
-                            (f.find, "Find")
+                        let (id, field, empty) = match f.replace {
+                            Some(field) if in_replace => (FieldId::Replace, field, "Replace"),
+                            _ => (FieldId::Find, f.find, "Find"),
                         };
-                        let caret = f.caret.filter(|c| c.0 == in_replace).map(|c| c.1);
-                        self.paint_field(rt, r, text, empty, caret, &ui);
+                        self.paint_field(rt, id, r, field, empty, &ui);
                     }
                     FindPart::Count => {
                         let ink = if f.no_match {
@@ -3239,58 +3283,130 @@ impl View {
         }
     }
 
-    /// A one-line text field in `r` showing `text` (or `empty`, dimmed), outlined
-    /// and with a caret at byte `caret` while it has the keyboard.
+    /// A boxed text field in `r`, outlined while it has the keyboard, showing
+    /// `empty` (dimmed) when it has no text.
     unsafe fn paint_field(
         &self,
         rt: &ID2D1HwndRenderTarget,
+        id: FieldId,
         r: D2D_RECT_F,
-        text: &str,
+        f: FieldView,
         empty: &str,
-        caret: Option<usize>,
         format: &IDWriteTextFormat,
     ) {
-        let k = self.ui();
         let rr = D2D1_ROUNDED_RECT {
             rect: r,
             radiusX: 3.0,
             radiusY: 3.0,
         };
-        let border = if caret.is_some() {
-            Ink::Accent
-        } else {
-            Ink::Rule
-        };
+        let border = if f.focused { Ink::Accent } else { Ink::Rule };
+        unsafe {
+            rt.FillRoundedRectangle(&rr, self.brush(Ink::Bg));
+            rt.DrawRoundedRectangle(&rr, self.brush(border), 1.0, None);
+            self.paint_input(rt, id, r, 6.0 * self.ui(), f, empty, format);
+        }
+    }
+
+    /// The text, selection and caret of field `id` in `r`, inset by `pad` at the
+    /// sides and scrolled to keep the caret in view.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn paint_input(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        id: FieldId,
+        r: D2D_RECT_F,
+        pad: f32,
+        f: FieldView,
+        empty: &str,
+        format: &IDWriteTextFormat,
+    ) {
+        const CARET_W: f32 = 1.5;
+        let text = f.field.text();
         let (shown, ink) = if text.is_empty() {
             (empty, Ink::Dim)
         } else {
             (text, Ink::Text)
         };
-        let (tx, tw) = (r.left + 6.0 * k, r.right - r.left - 12.0 * k);
+        let wide: Vec<u16> = shown.encode_utf16().collect();
+        let w = (r.right - r.left - 2.0 * pad).max(1.0);
         unsafe {
-            rt.FillRoundedRectangle(&rr, self.brush(Ink::Bg));
-            rt.DrawRoundedRectangle(&rr, self.brush(border), 1.0, None);
-            rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
-            if let Some(l) = self.panel_text(shown, format, tw, r.bottom - r.top) {
-                rt.DrawTextLayout(
-                    v2(tx, r.top),
-                    &l,
-                    self.brush(ink),
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                );
-                if let Some(cur) = caret {
-                    let i = text[..cur.min(text.len())].encode_utf16().count() as u32;
-                    let (mut x, mut y) = (0.0, 0.0);
-                    let mut m = DWRITE_HIT_TEST_METRICS::default();
-                    let _ = l.HitTestTextPosition(i, false, &mut x, &mut y, &mut m);
+            let Ok(l) = self.dw.CreateTextLayout(&wide, format, w, r.bottom - r.top) else {
+                return;
+            };
+            let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let at = |byte: usize| text[..byte].encode_utf16().count() as u32;
+            let (cx, cy, ch) = layout_caret(&l, at(f.field.caret()));
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = l.GetMetrics(&mut m);
+            let end = if text.is_empty() {
+                0.0
+            } else {
+                m.widthIncludingTrailingWhitespace
+            };
+            let room = w - CARET_W;
+            let scroll = f
+                .field
+                .scroll
+                .get()
+                .clamp((cx - room).max(0.0), cx.max(0.0));
+            let scroll = scroll.min((end - room).max(0.0));
+            f.field.scroll.set(scroll);
+
+            let x = r.left + pad - scroll;
+            let clip = rect(r.left + pad - 1.0, r.top, r.right - pad + 1.0, r.bottom);
+            rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            let sel = f.field.selection();
+            if f.focused && !sel.is_empty() {
+                for m in range_rects(&l, at(sel.start), at(sel.end)) {
+                    let (a, b) = (x + m.left, r.top + m.top);
                     rt.FillRectangle(
-                        &rect(tx + x, r.top + y, tx + x + 1.5, r.top + y + m.height),
-                        self.brush(Ink::Caret),
+                        &rect(a, b, a + m.width, b + m.height),
+                        self.brush(Ink::Selection),
                     );
                 }
             }
+            rt.DrawTextLayout(
+                v2(x, r.top),
+                &l,
+                self.brush(ink),
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+            if f.caret {
+                let (a, b) = (x + cx, r.top + cy);
+                rt.FillRectangle(&rect(a, b, a + CARET_W, b + ch), self.brush(Ink::Caret));
+            }
             rt.PopAxisAlignedClip();
+            if f.focused {
+                self.field_caret.set((x + cx, r.top + cy));
+            }
+            self.fields.borrow_mut().push(PaintedField {
+                id,
+                rect: r,
+                x,
+                layout: l,
+            });
         }
+    }
+
+    /// The text field at window point (x, y), if any.
+    pub fn field_at(&self, x: f32, y: f32) -> Option<FieldId> {
+        self.fields
+            .borrow()
+            .iter()
+            .rev()
+            .find(|f| {
+                let r = &f.rect;
+                x >= r.left && x < r.right && y >= r.top && y < r.bottom
+            })
+            .map(|f| f.id)
+    }
+
+    /// The UTF-16 index in field `id`'s text nearest to window x.
+    pub fn field_hit(&self, id: FieldId, x: f32) -> Option<u32> {
+        let fields = self.fields.borrow();
+        let f = fields.iter().rev().find(|f| f.id == id)?;
+        Some(layout_hit(&f.layout, x - f.x, (f.rect.bottom - f.rect.top) / 2.0).0)
     }
 
     /// Top-left (window coordinates) of a `w` x `h` panel hung below the caret
@@ -3392,9 +3508,15 @@ impl View {
                     );
                 }
             }
-            let caret = |url: bool| (l.caret.0 == url).then_some(l.caret.1);
-            self.paint_field(rt, geom.text, l.text, "Link text", caret(false), &ui);
-            self.paint_field(rt, geom.url, l.url, "URL, or [[note]]", caret(true), &ui);
+            self.paint_field(rt, FieldId::LinkText, geom.text, l.text, "Link text", &ui);
+            self.paint_field(
+                rt,
+                FieldId::LinkUrl,
+                geom.url,
+                l.url,
+                "URL, or [[note]]",
+                &ui,
+            );
         }
     }
 
@@ -3541,31 +3663,16 @@ impl View {
                 self.paint_frame(rt, rect(left, top, right, bottom), 8.0, 4, 3.0, false);
             }
 
-            // Query input with caret (placeholder when empty).
-            let (text, ink) = if p.query.is_empty() {
-                (p.placeholder, Ink::Dim)
-            } else {
-                (p.query, Ink::Text)
-            };
-            let wide: Vec<u16> = text.encode_utf16().collect();
-            if let Ok(l) = self.dw.CreateTextLayout(&wide, &ui, tw, input_h) {
-                let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                rt.DrawTextLayout(
-                    v2(tx, top),
-                    &l,
-                    self.brush(ink),
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
-                let i = p.query[..p.cur].encode_utf16().count() as u32;
-                let (mut x, mut y) = (0.0, 0.0);
-                let mut m = DWRITE_HIT_TEST_METRICS::default();
-                let _ = l.HitTestTextPosition(i, false, &mut x, &mut y, &mut m);
-                rt.FillRectangle(
-                    &rect(tx + x, top + y, tx + x + 1.5, top + y + m.height),
-                    self.brush(Ink::Caret),
-                );
-            }
+            let row = rect(left, top, right, top + input_h);
+            self.paint_input(
+                rt,
+                FieldId::Palette,
+                row,
+                16.0 * k,
+                p.query,
+                p.placeholder,
+                &ui,
+            );
             rt.FillRectangle(
                 &rect(left + 1.0, top + input_h, right - 1.0, top + input_h + 1.0),
                 self.brush(Ink::Rule),
@@ -3592,6 +3699,13 @@ impl View {
                         radiusY: 5.0,
                     };
                     rt.FillRoundedRectangle(&rr, self.brush(Ink::PaletteSel));
+                } else if p.hover == Some(i) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect(left + pad, y, right - pad, y + item_h),
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    };
+                    rt.FillRoundedRectangle(&rr, self.brush(Ink::TableHeader));
                 }
                 let detail_w = if item.detail.is_empty() {
                     0.0
@@ -3653,6 +3767,19 @@ impl View {
                     );
                 }
                 y += item_h;
+            }
+            let (first, total) = p.scrolled;
+            if total > p.items.len() && !p.items.is_empty() {
+                let track = p.items.len() as f32 * item_h;
+                let th = (track * p.items.len() as f32 / total as f32).max(20.0 * k);
+                let max = (total - p.items.len()) as f32;
+                let ty = top + input_h + pad + first as f32 / max * (track - th);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: rect(right - pad + 1.0, ty, right - 2.0, ty + th),
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                rt.FillRoundedRectangle(&rr, self.brush(Ink::Scrollbar));
             }
         }
     }
@@ -4068,12 +4195,8 @@ impl View {
             rt.FillRectangle(&rect(0.0, y0, w, y0 + 1.0), self.brush(Ink::Rule));
             let f = self.format(Family::Ui, 12.5, 400);
             let pad = 12.0 * self.ui();
-            let left: Vec<u16> = status
-                .prompt
-                .map(|p| p.0)
-                .unwrap_or(status.left)
-                .encode_utf16()
-                .collect();
+            let label = status.prompt.map_or(status.left, |p| p.0);
+            let left: Vec<u16> = label.encode_utf16().collect();
             let right: Vec<u16> = format!("{}     {}", status.right, status.mode)
                 .encode_utf16()
                 .collect();
@@ -4107,26 +4230,18 @@ impl View {
             if let Ok(ll) = self.dw.CreateTextLayout(&left, &f, w / 2.0, status_h) {
                 let _ = ll.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 let _ = ll.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let ink = if status.prompt.is_some_and(|p| p.1.is_some()) {
-                    Ink::Text
-                } else {
-                    Ink::StatusText
-                };
                 rt.DrawTextLayout(
                     v2(pad, y0),
                     &ll,
-                    self.brush(ink),
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    self.brush(Ink::StatusText),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
-                if let Some((text, Some(cur))) = status.prompt {
-                    let i = text[..cur].encode_utf16().count() as u32;
-                    let (mut x, mut y) = (0.0, 0.0);
-                    let mut m = DWRITE_HIT_TEST_METRICS::default();
-                    let _ = ll.HitTestTextPosition(i, false, &mut x, &mut y, &mut m);
-                    rt.FillRectangle(
-                        &rect(pad + x, y0 + y, pad + x + 1.5, y0 + y + m.height),
-                        self.brush(Ink::Caret),
-                    );
+                if let Some((_, field)) = status.prompt {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let _ = ll.GetMetrics(&mut m);
+                    let x = pad + m.widthIncludingTrailingWhitespace;
+                    let r = rect(x - 2.0, y0, (w / 2.0).max(x + 40.0), h);
+                    self.paint_input(rt, FieldId::Status, r, 2.0, field, "", &f);
                 }
             }
         }
@@ -4184,7 +4299,10 @@ mod tests {
         // Home's counterpart: the second visual line starts after that space.
         let last = text.len() as u32;
         let start = tb.wrap_start(last).unwrap();
-        assert!(start > end && text[..start as usize].ends_with(' '), "{start}");
+        assert!(
+            start > end && text[..start as usize].ends_with(' '),
+            "{start}"
+        );
         assert_eq!(tb.wrap_start(start), Some(start));
         assert_eq!(tb.caret(start).1, tb.caret(start + 1).1);
         assert_eq!(tb.wrap_start(end), None);

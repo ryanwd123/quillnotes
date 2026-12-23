@@ -7,10 +7,11 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use super::App;
-use crate::doc::{self, EditKind, Pos};
+use crate::doc::{EditKind, Pos};
 use crate::markdown::{self, Kind};
 use crate::platform;
-use crate::render::{LinkView, ViewMode};
+use crate::render::{FieldId, FieldView, LinkView, ViewMode};
+use crate::textfield::TextField;
 
 pub(super) struct LinkEdit {
     line: usize,
@@ -18,40 +19,44 @@ pub(super) struct LinkEdit {
     range: Range<usize>,
     /// The document version when it opened; after an edit `range` may be stale.
     version: u64,
-    text: String,
-    url: String,
+    pub(super) text: TextField,
+    pub(super) url: TextField,
     /// Kept from the link being edited.
     title: String,
     bare: bool,
     editing: bool,
-    /// The field with the keyboard (true for the URL) and its caret.
+    /// The field with the keyboard (true for the URL).
     in_url: bool,
-    cur: usize,
 }
 
 impl LinkEdit {
-    fn field(&mut self) -> (&mut String, &mut usize) {
-        let f = if self.in_url {
-            &mut self.url
+    /// The field with the keyboard.
+    pub(super) fn active(&self) -> FieldId {
+        if self.in_url {
+            FieldId::LinkUrl
         } else {
-            &mut self.text
-        };
-        (f, &mut self.cur)
-    }
-
-    /// The editor for painting.
-    pub(super) fn view(&self) -> LinkView<'_> {
-        LinkView {
-            at: Pos::new(self.line, self.range.start),
-            text: &self.text,
-            url: &self.url,
-            caret: (self.in_url, self.cur),
+            FieldId::LinkText
         }
     }
 
+    /// The editor for painting; `caret` is whether the caret shows.
+    pub(super) fn view(&self, caret: bool) -> LinkView<'_> {
+        LinkView {
+            at: Pos::new(self.line, self.range.start),
+            text: FieldView::new(&self.text, !self.in_url, caret),
+            url: FieldView::new(&self.url, self.in_url, caret),
+        }
+    }
+
+    /// Gives field `id` the keyboard, its selection as it was.
+    pub(super) fn set_active(&mut self, id: FieldId) {
+        self.in_url = id == FieldId::LinkUrl;
+    }
+
+    /// Moves the keyboard to a field, its text selected.
     fn focus(&mut self, url: bool) {
         self.in_url = url;
-        self.cur = if url { self.url.len() } else { self.text.len() };
+        if url { &mut self.url } else { &mut self.text }.select_all();
     }
 }
 
@@ -87,18 +92,17 @@ impl App {
             line: a.line,
             range: a.col..b.col,
             version: self.doc.version,
-            text: String::new(),
-            url: String::new(),
+            text: TextField::default(),
+            url: TextField::default(),
             title: String::new(),
             bare: false,
             editing: false,
             in_url: false,
-            cur: 0,
         };
         if let Some(l) = found {
-            edit.text = line[l.text].to_string();
+            edit.text = TextField::new(&line[l.text]);
             edit.range = l.range;
-            edit.url = l.target;
+            edit.url = TextField::new(l.target);
             edit.title = l.title;
             edit.bare = l.bare;
             edit.editing = true;
@@ -106,11 +110,11 @@ impl App {
         } else if self.mode == ViewMode::Live2 {
             let sel = self.doc.text_range(a, b);
             if is_url(&sel) {
-                edit.url = sel;
+                edit.url = TextField::new(sel);
             } else {
-                edit.text = sel;
+                edit.text = TextField::new(sel);
             }
-            edit.focus(!edit.text.is_empty());
+            edit.focus(!edit.text.text().is_empty());
         } else {
             return self.make_link();
         }
@@ -120,10 +124,7 @@ impl App {
     }
 
     /// A key while the link editor is open, which takes them all.
-    pub(super) fn link_key(&mut self, key: VIRTUAL_KEY, ctrl: bool) {
-        let paste = (ctrl && key == VK_V)
-            .then(|| platform::get_clipboard(self.hwnd))
-            .flatten();
+    pub(super) fn link_key(&mut self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) {
         let Some(e) = &mut self.link_edit else { return };
         match key {
             VK_ESCAPE => self.link_edit = None,
@@ -133,52 +134,10 @@ impl App {
             VK_UP => e.focus(false),
             VK_DOWN => e.focus(true),
             _ => {
-                let (f, cur) = e.field();
-                match key {
-                    VK_BACK if *cur > 0 => {
-                        let s = if ctrl {
-                            doc::prev_word(f, *cur)
-                        } else {
-                            doc::prev_boundary(f, *cur)
-                        };
-                        f.replace_range(s..*cur, "");
-                        *cur = s;
-                    }
-                    VK_DELETE if *cur < f.len() => {
-                        let e = if ctrl {
-                            doc::next_word(f, *cur)
-                        } else {
-                            doc::next_boundary(f, *cur)
-                        };
-                        f.replace_range(*cur..e, "");
-                    }
-                    VK_LEFT if ctrl => *cur = doc::prev_word(f, *cur),
-                    VK_LEFT => *cur = doc::prev_boundary(f, *cur),
-                    VK_RIGHT if ctrl => *cur = doc::next_word(f, *cur),
-                    VK_RIGHT => *cur = doc::next_boundary(f, *cur),
-                    VK_HOME => *cur = 0,
-                    VK_END => *cur = f.len(),
-                    VK_V => {
-                        let t = paste.as_deref().unwrap_or("");
-                        let t = t.lines().next().unwrap_or("").trim();
-                        f.insert_str(*cur, t);
-                        *cur += t.len();
-                    }
-                    _ => {}
-                }
+                self.field_key(key, ctrl, shift);
             }
         }
-        self.invalidate();
-    }
-
-    /// Text typed while the link editor is open.
-    pub(super) fn link_char(&mut self, s: &str) {
-        if let Some(e) = &mut self.link_edit {
-            let (f, cur) = e.field();
-            f.insert_str(*cur, s);
-            *cur += s.len();
-            self.invalidate();
-        }
+        self.show_caret();
     }
 
     /// A click while the link editor is open: a field takes the keyboard, and a
@@ -193,7 +152,9 @@ impl App {
         match geom {
             Some(g) if contains(&g.panel, x, y) => {
                 if contains(&g.text, x, y) || contains(&g.url, x, y) {
-                    e.focus(contains(&g.url, x, y));
+                    e.in_url = contains(&g.url, x, y);
+                    let id = e.active();
+                    self.field_click(id, x, y);
                 }
                 true
             }
@@ -213,11 +174,11 @@ impl App {
         if e.version != self.doc.version || e.line >= self.doc.lines.len() {
             return self.say("The note changed, so the link was left as it was");
         }
-        let url = e.url.trim();
+        let url = e.url.text().trim();
         let text = if url.is_empty() {
-            e.text.clone()
+            e.text.text().to_string()
         } else {
-            markdown::link_markdown(&e.text, url, &e.title, e.bare)
+            markdown::link_markdown(e.text.text(), url, &e.title, e.bare)
         };
         if text.is_empty() && e.range.is_empty() {
             return;
@@ -248,6 +209,12 @@ mod tests {
     use super::super::tests::app;
     use super::*;
 
+    fn typed(a: &mut App, s: &str) {
+        for u in s.encode_utf16() {
+            a.on_char(u);
+        }
+    }
+
     fn at(a: &mut App, col: usize) {
         a.set_sel(Pos::new(0, col), Pos::new(0, col));
     }
@@ -258,15 +225,19 @@ mod tests {
         at(&mut a, 7);
         a.link_command();
         let e = a.link_edit.as_ref().unwrap();
-        assert_eq!((e.text.as_str(), e.url.as_str()), ("docs", "https://a.b"));
+        assert_eq!((e.text.text(), e.url.text()), ("docs", "https://a.b"));
         assert!(e.in_url);
+        // A field is selected on the way in, to be typed over; End keeps its text.
+        assert_eq!(e.url.selected_text(), "https://a.b");
+        a.link_key(VK_END, false, false);
         for _ in 0..3 {
-            a.link_key(VK_BACK, false);
+            a.link_key(VK_BACK, false, false);
         }
-        a.link_char("x.y");
-        a.link_key(VK_TAB, false);
-        a.link_char("!");
-        a.link_key(VK_RETURN, false);
+        typed(&mut a, "x.y");
+        a.link_key(VK_TAB, false, false);
+        a.link_key(VK_END, false, false);
+        typed(&mut a, "!");
+        a.link_key(VK_RETURN, false, false);
         assert!(a.link_edit.is_none());
         assert_eq!(a.doc.lines, ["see [docs!](https://x.y) now"]);
         assert_eq!(a.cursor, Pos::new(0, 24));
@@ -279,9 +250,9 @@ mod tests {
         let mut a = app("[[Note|alias]]");
         at(&mut a, 14);
         a.link_command();
-        a.link_key(VK_UP, false);
-        a.link_key(VK_BACK, true);
-        a.link_key(VK_RETURN, false);
+        a.link_key(VK_UP, false, false);
+        a.link_key(VK_BACK, true, false);
+        a.link_key(VK_RETURN, false, false);
         assert_eq!(a.doc.lines, ["[[Note]]"]);
     }
 
@@ -290,8 +261,8 @@ mod tests {
         let mut a = app("a [b](u) c");
         at(&mut a, 4);
         a.link_command();
-        a.link_key(VK_BACK, false);
-        a.link_key(VK_RETURN, false);
+        a.link_key(VK_BACK, false, false);
+        a.link_key(VK_RETURN, false, false);
         assert_eq!(a.doc.lines, ["a b c"]);
     }
 
@@ -301,8 +272,8 @@ mod tests {
         a.set_sel(Pos::new(0, 0), Pos::new(0, 4));
         a.link_command();
         assert!(a.link_edit.as_ref().unwrap().in_url);
-        a.link_char("https://x");
-        a.link_key(VK_RETURN, false);
+        typed(&mut a, "https://x");
+        a.link_key(VK_RETURN, false, false);
         assert_eq!(a.doc.lines, ["[word](https://x) here"]);
         assert_eq!(a.cursor, Pos::new(0, 17));
 
@@ -311,19 +282,19 @@ mod tests {
         at(&mut a, 1);
         a.link_command();
         assert!(!a.link_edit.as_ref().unwrap().in_url);
-        a.link_key(VK_RETURN, false);
+        a.link_key(VK_RETURN, false, false);
         assert_eq!(a.doc.lines, ["ab"]);
         a.link_command();
-        a.link_char("t");
-        a.link_key(VK_TAB, false);
-        a.link_char("[[Note]]");
-        a.link_key(VK_ESCAPE, false);
+        typed(&mut a, "t");
+        a.link_key(VK_TAB, false, false);
+        typed(&mut a, "[[Note]]");
+        a.link_key(VK_ESCAPE, false, false);
         assert_eq!(a.doc.lines, ["ab"]);
         a.link_command();
-        a.link_char("t");
-        a.link_key(VK_TAB, false);
-        a.link_char("[[Note]]");
-        a.link_key(VK_RETURN, false);
+        typed(&mut a, "t");
+        a.link_key(VK_TAB, false, false);
+        typed(&mut a, "[[Note]]");
+        a.link_key(VK_RETURN, false, false);
         assert_eq!(a.doc.lines, ["a[[Note|t]]b"]);
     }
 

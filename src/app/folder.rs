@@ -215,7 +215,15 @@ impl App {
             return self.say("Open a folder first (Ctrl+R)");
         };
         self.rescan();
-        let p = Palette::files(&dir, &self.entries, self.doc.path.as_deref());
+        // Files visited lately first, so Ctrl+P, Enter goes back to the last one.
+        let open = self.doc.path.as_deref();
+        let mut recent: Vec<&Path> = Vec::new();
+        for e in self.back.iter().rev().chain(&self.forward) {
+            if Some(e.path.as_path()) != open && !recent.contains(&e.path.as_path()) {
+                recent.push(&e.path);
+            }
+        }
+        let p = Palette::files(&dir, &self.entries, open, &recent);
         self.open_palette(p);
     }
 
@@ -367,7 +375,7 @@ impl App {
         if p.mode != Mode::Search {
             return;
         }
-        if p.query.trim().is_empty() {
+        if p.query().trim().is_empty() {
             self.message = None;
             return;
         }
@@ -434,8 +442,7 @@ impl App {
             return;
         };
         let text = opt.text(&self.folder_settings);
-        let cur = text.len();
-        self.open_path_prompt(PromptKind::FolderText(opt), dir, text, cur);
+        self.open_path_prompt(PromptKind::FolderText(opt), dir, text);
     }
 
     /// The daily notes folder.
@@ -1499,7 +1506,7 @@ mod tests {
 
         // Save As starts in the note's folder.
         a.save_as();
-        assert_eq!(a.palette.as_ref().unwrap().query, "notes/new/");
+        assert_eq!(a.palette.as_ref().unwrap().query(), "notes/new/");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1520,7 +1527,7 @@ mod tests {
         a.set_sel(Pos::new(1, 4), Pos::new(1, 10));
         a.search_files();
         let p = a.palette.as_ref().unwrap();
-        assert_eq!(p.query, "needle");
+        assert_eq!(p.query(), "needle");
         assert_eq!(p.found, (2, 2, false));
         let (rows, _) = p.visible();
         assert_eq!(rows[0].0.detail, "sub/b.md:2");
@@ -1582,7 +1589,7 @@ mod tests {
         // Escape clears the query and goes back to the open document...
         a.palette_key(VK_ESCAPE, false, false);
         let p = a.palette.as_ref().unwrap();
-        assert!(p.query.is_empty() && p.selected().is_none());
+        assert!(p.query().is_empty() && p.selected().is_none());
         assert_eq!(a.doc.version, version);
         assert_eq!(a.doc.lines[2], "three");
         // ...and again closes the search.
@@ -1638,7 +1645,7 @@ mod tests {
         };
         press(&mut a, VK_A, b'a');
         let p = a.palette.as_ref().expect("new file palette");
-        assert_eq!((p.mode, p.query.as_str()), (Mode::NewFile, "sub/"));
+        assert_eq!((p.mode, p.query()), (Mode::NewFile, "sub/"));
         press(&mut a, VK_A, b'a');
         press(&mut a, VK_B, b'b');
         let p = a.palette.as_ref().unwrap();
@@ -1677,16 +1684,15 @@ mod tests {
         a.folder = Some(root.clone());
         a.entries = workspace::scan(&root);
 
-        // Starts on the path, caret before the extension.
+        // Starts on the path, the name selected up to its extension.
         a.rename_prompt(&file);
         let p = a.palette.as_mut().unwrap();
         assert_eq!(
-            (p.mode, p.query.as_str(), p.cur),
-            (Mode::Rename, "sub/old.md", 7)
+            (p.mode, p.query(), p.input.selection()),
+            (Mode::Rename, "sub/old.md", 4..7)
         );
-        p.backspace(true);
         p.insert("new");
-        assert_eq!(p.query, "sub/new.md");
+        assert_eq!(p.query(), "sub/new.md");
         a.palette_accept();
         assert!(a.palette.is_none());
         let renamed = root.join("sub").join("new.md");
@@ -1695,19 +1701,16 @@ mod tests {
         // Editing the folders moves it.
         a.rename_prompt(&renamed);
         let p = a.palette.as_mut().unwrap();
-        p.home();
-        p.delete();
-        p.delete();
-        p.delete();
-        p.delete();
-        assert_eq!(p.query, "new.md");
+        p.input.select(0, 4);
+        p.insert("");
+        assert_eq!(p.query(), "new.md");
         a.palette_accept();
         assert!(root.join("new.md").exists());
 
         // A folder can't move into itself.
         a.rename_prompt(&root.join("sub"));
         let p = a.palette.as_mut().unwrap();
-        p.insert("/in");
+        p.insert("sub/in");
         assert!(matches!(
             p.selected().unwrap().target,
             Target::SaveInvalid(_)

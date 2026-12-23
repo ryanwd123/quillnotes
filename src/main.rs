@@ -19,6 +19,7 @@ mod settings;
 mod slash;
 mod spell;
 mod table;
+mod textfield;
 mod theme;
 mod workspace;
 
@@ -103,6 +104,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_CHAR => {
                 app.on_char(wparam.0 as u16);
                 LRESULT(0)
+            }
+            WM_IME_STARTCOMPOSITION => {
+                app.update_ime();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 if app.on_key(wparam.0 as u16) {

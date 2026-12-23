@@ -61,7 +61,7 @@ Shortcuts follow VS Code's defaults where they don't clash with Markdown formatt
 
 A window can have one folder open, like a VS Code workspace (subfolders included, no multi-root). Open one with **File: Open Folder…** in the palette, `Ctrl+R`, or `quillnotes.exe C:\path\to\folder`. Started without arguments, QuillNotes reopens the last folder and the file that was open in it. A folder opens where it was left: the caret and scroll in that file, and the `Alt+Left` history of files before it.
 
-* `Ctrl+P` lists the folder's Markdown and text files by name, with their subfolder shown on the right. The search matches the name and the folder, so `2024 jan` finds `projects/2024/jan.md`.
+* `Ctrl+P` lists the folder's Markdown and text files by name, with their subfolder shown on the right. The search matches the name and the folder, so `2024 jan` finds `projects/2024/jan.md`. Files visited in this window come first, the last one on top.
 * `Ctrl+Shift+F` searches the text of the folder's Markdown files (not `.txt` or other files) and lists each matching line with its file and line number. The search is case-insensitive and starts with the selected text; the open file is searched as edited, even unsaved. The search is a panel across the top third of the editor: `Up` and `Down` show each result in the editor below it, centered, without opening it. `Enter` opens the file with the match selected, and `F3` then goes on to the next match in it. `Escape` clears the search, and again closes it, going back to where you were.
 * `Ctrl+R` lists recent folders, with **Open Folder…** first. `Shift+Delete` removes the highlighted folder from the list (the folder itself is not touched).
 * The **explorer** (`Ctrl+B` to show or hide, `Ctrl+Shift+E` to switch focus to or from it, `Ctrl+0` to focus it) shows the folder tree, skipping hidden folders such as `.git`, `node_modules` and build output tagged with `CACHEDIR.TAG` (like Rust's `target`). Click or press `Enter` to open a file; non-text files open in their usual app. `Delete` moves to the Recycle Bin after a confirmation (turn it off in **Preferences: Open Settings**). `F2` renames, and a name like `archive/old.md` moves the file. `Ctrl+X` / `Ctrl+V` or drag and drop move files and folders. Right-click for New File, New Folder, Rename, Delete and Reveal in File Explorer. If the open file is moved or renamed, the editor follows it, and when other notes link to a moved note (`[[name]]` or relative `.md` links) QuillNotes offers to update those links and the relative links inside it. With the explorer focused, `A` starts a new file and `Shift+A` a new folder; the header has buttons for both, and a funnel that shows only Markdown files (hiding `data` folders and everything else).
@@ -157,6 +157,10 @@ To work with a table as Markdown text, select from outside it into it (for examp
 
 To add a command, add a variant to `Command` and an entry to `COMMANDS` in `src/palette.rs`, then handle it in `App::palette_accept`. To give it a shortcut, add an `Action` and its default keys to `ACTIONS` in `src/keymap.rs`, then handle it in `App::run_action`.
 
+### Input boxes
+
+Every input outside the document (find and replace, search, the palettes, the link editor, go to line) is the same text field: selecting with `Shift` / `Ctrl+Shift` and the arrows or the mouse, word deletion, clipboard, undo and a right-click menu. Find starts with its last query selected, so typing replaces it.
+
 The status bar shows the file name and modified state on the left. On the right it shows line and column, word count (selected and total), line endings and mode.
 
 ## Building
@@ -177,9 +181,11 @@ The executable is `target/release/quillnotes.exe`. To open a file or folder, pas
 | `src/doc.rs` | Text model as a list of lines, grouped undo/redo, grapheme and word boundaries. Unit-tested. |
 | `src/render.rs` | DirectWrite layout per line with a source↔display offset map, layout caching, painting, hit-testing. |
 | `src/app.rs` | Editor state, key and mouse handling, Markdown-aware editing commands, find, files. |
+| `src/app/input.rs` | Keys, mouse and clipboard for the text fields outside the document. |
 | `src/app/folder.rs` | Open folder, quick open, explorer panel and its file operations, folder settings, autosave. |
 | `src/workspace.rs` | Folder scanning, tree visibility, recent folders, folder settings model. Unit-tested. |
 | `src/palette.rs` | Command palette: commands, term matching, filtering and selection. Unit-tested. |
+| `src/textfield.rs` | The one-line text field: selection, editing, undo. Unit-tested. |
 | `src/settings.rs` | Persisted `key=value` settings in `%APPDATA%\QuillNotes\settings.ini`. |
 | `src/keymap.rs` | Keyboard shortcuts: commands, default keys, parsing and writing `keymap.ini`. Unit-tested. |
 | `src/table.rs` | Tables: cell lookup, row/column/alignment changes, serialization. Unit-tested. |

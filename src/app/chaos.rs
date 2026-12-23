@@ -604,9 +604,12 @@ fn check_pos(what: &str, a: &App, p: Pos) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn check_text(what: &str, s: &str, cur: usize) -> std::result::Result<(), String> {
-    if cur > s.len() || !s.is_char_boundary(cur) {
-        return Err(format!("{what} cursor {cur} is not a char boundary in {s:?}"));
+fn check_field(what: &str, f: &TextField) -> std::result::Result<(), String> {
+    for i in [f.anchor(), f.caret()] {
+        if !f.text().is_char_boundary(i) {
+            let s = f.text();
+            return Err(format!("{what} offset {i} is not a char boundary in {s:?}"));
+        }
     }
     Ok(())
 }
@@ -632,10 +635,11 @@ fn check(a: &App) -> std::result::Result<(), String> {
         ));
     }
     if let Some(p) = &a.palette {
-        check_text("palette", &p.query, p.cur)?;
+        check_field("palette", &p.input)?;
     }
     if let Some(p) = &a.prompt {
-        check_text("prompt", &p.text, p.cur)?;
+        check_field("prompt", &p.input)?;
+        check_field("prompt", &p.other)?;
     }
     if let Some(m) = &a.slash
         && m.selected >= m.matches.len().max(1)

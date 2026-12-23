@@ -8,7 +8,7 @@ Shortcuts follow VS Code where they don't clash with Markdown formatting (`Ctrl+
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+P` | Go to a file in the open folder (type part of its name or folder) |
+| `Ctrl+P` | Go to a file in the open folder (type part of its name or folder); files you were in lately come first |
 | `Ctrl+Shift+2`, or `@` first in `Ctrl+P` | Go to a heading in this note (`Esc` goes back) |
 | `Ctrl+Shift+F` | Search the text of the folder's Markdown files; `Up`/`Down` preview a result, `Enter` opens it, `Escape` clears then closes |
 | `Ctrl+R` | Open a recent folder, or **Open Folder…**; `Shift+Delete` removes the highlighted one from the list |
@@ -100,6 +100,8 @@ Hover a table to get **+** buttons for a new row or column. Select from outside 
 | `Enter` | New line, continuing lists and quotes |
 | `Shift+Enter` | New line without continuing the list |
 
+The same keys edit every input box (find, search, the palette, the link editor, renaming): `Shift` and `Ctrl+Shift` with the arrows select, `Ctrl+Backspace` / `Ctrl+Delete` delete a word, and `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Z` and `Ctrl+Y` work as in the document. Double-click selects a word, a third click everything. Right-click there, or in the text, for cut, copy and paste.
+
 Code blocks are syntax highlighted when the fence names the language, as in ```` ```rust ````. Any of these names work (in any case):
 
 | Language | Fence names |
@@ -126,7 +128,7 @@ Misspelled words get a red wavy underline (Windows' spell checker, in your langu
 | `F1` or `Ctrl+Shift+P` | Command palette (fonts, rendering options, folder settings, table actions, …) |
 | `Ctrl+F` | Find (`Enter`/`F3` next, `Shift+Enter`/`Shift+F3` previous; click the document to edit with find left open, `Ctrl+F` or a status bar click to return, `Esc` to close) |
 | `Ctrl+H` | Replace: `Tab` switches between find and replace, `Enter` in the replacement replaces the match and goes to the next, `Ctrl+Enter` replaces all (one undo step) |
-| `Ctrl+G` | Go to line |
+| `Ctrl+G` | Go to a line, or `line:column`, shown as you type (`Esc` goes back) |
 | Click a link | Open it (`Ctrl+Click` on the line you are editing; `[[Note]]` opens the note) |
 | `Ctrl+Shift+O` | Show / hide the outline of headings, with the notes that link to this one (backlinks) below it |
 | `Ctrl+Shift+[` / `Ctrl+Shift+]` | Fold / unfold the section under the heading the caret is in (click the `⋯` to unfold; **View: Unfold All Headings** in the palette) |

@@ -8,6 +8,7 @@ use crate::keymap::{Action, Keymap};
 use crate::options::{Opt, Pref, Prefs, RenderOptions};
 use crate::render::PALETTE_ROWS;
 use crate::table::TableCmd;
+use crate::textfield::TextField;
 use crate::workspace::{self, Entry, FolderOpt, FolderSettings};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -280,9 +281,8 @@ const LABEL_MAX: usize = 160;
 
 pub struct Palette {
     pub mode: Mode,
-    pub query: String,
-    /// Caret byte offset in `query`.
-    pub cur: usize,
+    /// The query. After changing it, call [`Palette::edited`].
+    pub input: TextField,
     items: Vec<Item>,
     /// Matching item indices with the matched byte offsets of each label.
     filtered: Vec<(usize, Vec<usize>)>,
@@ -378,8 +378,7 @@ impl Palette {
     fn new(mode: Mode, items: Vec<Item>) -> Self {
         let mut p = Palette {
             mode,
-            query: String::new(),
-            cur: 0,
+            input: TextField::default(),
             items,
             filtered: Vec::new(),
             selected: 0,
@@ -464,13 +463,13 @@ impl Palette {
             Target::ResetOptions,
         ));
         let mut p = Palette::new(Mode::Options, items);
-        p.insert(query);
+        p.start_with(query);
         p
     }
 
     /// Quick open: the QuillNotes-readable files under `root`, by name, with their
-    /// folder shown and searchable.
-    pub fn files(root: &Path, entries: &[Entry], current: Option<&Path>) -> Self {
+    /// folder shown and searchable. Those in `recent` come first, in its order.
+    pub fn files(root: &Path, entries: &[Entry], current: Option<&Path>, recent: &[&Path]) -> Self {
         let mut items: Vec<Item> = entries
             .iter()
             .filter(|e| !e.is_dir && workspace::is_text(&e.path))
@@ -480,26 +479,35 @@ impl Palette {
                     .parent()
                     .map(|p| workspace::relative(root, p))
                     .unwrap_or_default();
-                let detail = if current == Some(e.path.as_path()) {
-                    if folder.is_empty() {
-                        "open".to_string()
-                    } else {
-                        format!("{folder}  \u{b7}  open")
-                    }
+                let state = if current == Some(e.path.as_path()) {
+                    "open"
+                } else if recent.contains(&e.path.as_path()) {
+                    "recent"
                 } else {
-                    folder.clone()
+                    ""
                 };
+                let dot = if folder.is_empty() || state.is_empty() {
+                    ""
+                } else {
+                    "  \u{b7}  "
+                };
+                let detail = format!("{folder}{dot}{state}");
                 Item {
                     keywords: folder,
                     ..Item::new(e.name.clone(), detail, Target::OpenFile(e.path.clone()))
                 }
             })
             .collect();
-        items.sort_by(|a, b| {
-            a.label
-                .to_lowercase()
-                .cmp(&b.label.to_lowercase())
-                .then(a.keywords.cmp(&b.keywords))
+        items.sort_by_cached_key(|i| {
+            let at = match &i.target {
+                Target::OpenFile(p) => recent.iter().position(|r| r == p),
+                _ => None,
+            };
+            (
+                at.unwrap_or(usize::MAX),
+                i.label.to_lowercase(),
+                i.keywords.clone(),
+            )
         });
         Palette::new(Mode::Files, items)
     }
@@ -508,7 +516,7 @@ impl Palette {
     pub fn search(files: Vec<SearchFile>, query: &str) -> Self {
         let mut p = Palette::new(Mode::Search, Vec::new());
         p.search = files;
-        p.insert(query);
+        p.start_with(query);
         p
     }
 
@@ -634,16 +642,17 @@ impl Palette {
     }
 
     /// Rename `from` by editing its path in the folder (another folder moves it),
-    /// with the caret before the extension, like Explorer.
+    /// with the name selected up to its extension, like Explorer.
     pub fn rename(root: &Path, dirs: Vec<String>, from: &Path) -> Self {
         let start = workspace::relative(root, from);
         let mut p = Palette::path(Mode::Rename, root, dirs, &start, "", Some(from));
         let name = start.rsplit('/').next().unwrap_or("");
-        if !from.is_dir()
-            && let Some(dot) = name.rfind('.').filter(|&i| i > 0)
-        {
-            p.cur = start.len() - name.len() + dot;
-        }
+        let stem = match name.rfind('.') {
+            Some(dot) if dot > 0 && !from.is_dir() => dot,
+            _ => name.len(),
+        };
+        let at = start.len() - name.len();
+        p.input.select(at, at + stem);
         p
     }
 
@@ -668,7 +677,7 @@ impl Palette {
 
     /// The separator to show and complete with: `/`, unless the query uses only `\`.
     fn sep(&self) -> &'static str {
-        if self.query.contains('\\') && !self.query.contains('/') {
+        if self.query().contains('\\') && !self.query().contains('/') {
             "\\"
         } else {
             "/"
@@ -685,7 +694,7 @@ impl Palette {
         let sep = self.sep();
         // Taken while the rows are built from it.
         let Some(s) = self.save.take() else { return };
-        let q = self.query.replace('/', "\\");
+        let q = self.query().replace('/', "\\");
         let (parent, name) = q.rsplit_once('\\').unwrap_or(("", &q));
         // Doubled or leading separators are ignored.
         let segs: Vec<&str> = parent
@@ -804,7 +813,7 @@ impl Palette {
     pub fn save_complete(&mut self) {
         let Some(s) = &self.save else { return };
         let typed = !self
-            .query
+            .query()
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or("")
@@ -818,7 +827,7 @@ impl Palette {
             Some(q) => q,
             None if !typed && !s.suggested.is_empty() => {
                 let name = s.suggested.strip_suffix(".md").unwrap_or(&s.suggested);
-                format!("{}{name}", self.query)
+                format!("{}{name}", self.query())
             }
             None => match self
                 .filtered
@@ -829,8 +838,7 @@ impl Palette {
                 None => return,
             },
         };
-        self.query = fill;
-        self.cur = self.query.len();
+        self.input.set(&fill);
         self.refilter();
     }
 
@@ -878,7 +886,7 @@ impl Palette {
             Mode::Files => "No matching files",
             Mode::Folders => "No matching folders",
             Mode::FolderSettings => "No matching settings",
-            Mode::Search if self.query.trim().is_empty() => "Type to search the folder's notes",
+            Mode::Search if self.query().trim().is_empty() => "Type to search the folder's notes",
             Mode::Search => "No results",
             Mode::Headings => "No matching headings",
             Mode::Preferences => "No matching settings",
@@ -900,9 +908,9 @@ impl Palette {
             .filter_map(|(i, it)| {
                 // Keywords are searched too, but only label characters are highlighted.
                 let (score, hits) = if it.keywords.is_empty() {
-                    term_match(&self.query, &it.label)?
+                    term_match(self.input.text(), &it.label)?
                 } else {
-                    term_match(&self.query, &format!("{} {}", it.label, it.keywords))?
+                    term_match(self.input.text(), &format!("{} {}", it.label, it.keywords))?
                 };
                 Some((
                     score,
@@ -924,7 +932,7 @@ impl Palette {
         self.selected = 0;
         self.first = 0;
         self.found = (0, 0, false);
-        let q = self.query.trim();
+        let q = self.input.text().trim();
         if q.is_empty() {
             return;
         }
@@ -988,6 +996,11 @@ impl Palette {
         self.rows
     }
 
+    /// The first visible row and the number of rows, for the scrollbar.
+    pub fn extent(&self) -> (usize, usize) {
+        (self.first, self.filtered.len())
+    }
+
     /// Shows `rows` items at once, keeping the selection in view.
     pub fn set_rows(&mut self, rows: usize) {
         self.rows = rows.max(1);
@@ -1029,55 +1042,29 @@ impl Palette {
 
     // Query editing.
 
+    pub fn query(&self) -> &str {
+        self.input.text()
+    }
+
+    /// Starts with `query` selected, so it can be kept or typed over.
+    fn start_with(&mut self, query: &str) {
+        self.input = TextField::selected(query);
+        self.refilter();
+    }
+
+    /// Lists what matches after the query changed.
+    pub fn edited(&mut self) {
+        self.refilter();
+    }
+
     pub fn insert(&mut self, s: &str) {
-        let s: String = s.chars().filter(|c| !c.is_control()).collect();
-        self.query.insert_str(self.cur, &s);
-        self.cur += s.len();
+        self.input.insert(s);
         self.refilter();
     }
 
     pub fn clear(&mut self) {
-        self.query.clear();
-        self.cur = 0;
+        self.input.set("");
         self.refilter();
-    }
-
-    pub fn backspace(&mut self, word: bool) {
-        if self.cur == 0 {
-            return;
-        }
-        let start = if word {
-            doc::prev_word(&self.query, self.cur)
-        } else {
-            doc::prev_boundary(&self.query, self.cur)
-        };
-        self.query.replace_range(start..self.cur, "");
-        self.cur = start;
-        self.refilter();
-    }
-
-    pub fn delete(&mut self) {
-        if self.cur < self.query.len() {
-            let end = doc::next_boundary(&self.query, self.cur);
-            self.query.replace_range(self.cur..end, "");
-            self.refilter();
-        }
-    }
-
-    pub fn left(&mut self) {
-        self.cur = doc::prev_boundary(&self.query, self.cur);
-    }
-
-    pub fn right(&mut self) {
-        self.cur = doc::next_boundary(&self.query, self.cur);
-    }
-
-    pub fn home(&mut self) {
-        self.cur = 0;
-    }
-
-    pub fn end(&mut self) {
-        self.cur = self.query.len();
     }
 }
 
@@ -1119,7 +1106,7 @@ mod tests {
         // A filtered list keeps its query.
         p.insert("b");
         assert_eq!(p.remove_folder(), Some(PathBuf::from(r"C:\b")));
-        assert_eq!(p.query, "b");
+        assert_eq!(p.query(), "b");
         // "Open Folder..." can't be removed.
         p.clear();
         assert_eq!(
@@ -1181,8 +1168,7 @@ mod tests {
             p.selected().unwrap().target,
             Target::Font("Cascadia Mono".into())
         );
-        p.backspace(false);
-        p.backspace(false);
+        p.clear();
         assert_eq!(p.visible().0.len(), 5);
         p.insert("zzz");
         assert!(p.selected().is_none());
@@ -1310,11 +1296,11 @@ mod tests {
         assert_eq!(labels(&p), ["Save as pro.md", "projects/"]);
         assert_eq!(p.visible().0[1].1, &[0, 1, 2]);
         p.save_complete();
-        assert_eq!(p.query, "projects/");
+        assert_eq!(p.query(), "projects/");
         assert_eq!(labels(&p)[1], "projects/work/");
         // With no name typed, Tab fills in the suggestion.
         p.save_complete();
-        assert_eq!(p.query, "projects/Meeting notes");
+        assert_eq!(p.query(), "projects/Meeting notes");
 
         // Either slash works; missing folders are created; .md is added.
         p.clear();
@@ -1342,7 +1328,7 @@ mod tests {
         p.move_by(1);
         assert_eq!(target(&p), Target::SaveFolder("projects/work/".into()));
         p.save_complete();
-        assert_eq!(p.query, "projects/work/");
+        assert_eq!(p.query(), "projects/work/");
 
         for bad in ["../up", "a:b"] {
             p.clear();
