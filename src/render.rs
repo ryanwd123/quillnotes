@@ -3344,7 +3344,7 @@ impl View {
             } else {
                 m.widthIncludingTrailingWhitespace
             };
-            let room = w - CARET_W;
+            let room = (w - CARET_W).max(0.0);
             let scroll = f
                 .field
                 .scroll
