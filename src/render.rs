@@ -1865,7 +1865,11 @@ impl View {
         let o = self.opts;
         // Option lengths scale with zoom.
         let opt = |i: usize| o.num(i) * z;
-        let max_w = opt(num::CONTENT_WIDTH);
+        let max_w = if o.fit_window {
+            f32::INFINITY
+        } else {
+            opt(num::CONTENT_WIDTH)
+        };
         let margin = 48.0 * z;
         let inset = self.inset();
         let area = self.right() - inset;

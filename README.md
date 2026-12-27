@@ -149,6 +149,7 @@ To work with a table as Markdown text, select from outside it into it (for examp
   * spacing around paragraphs, above and below headings, before and after lists, and between list items;
   * list and quote indent, blank-line height, code block padding, table cell padding, and horizontal rule spacing;
   * line height, content width, code font size and UI font size;
+  * fit content to the window width, in place of the fixed content width;
   * reset to defaults.
 
 * **Preferences: Open Settings Folder** opens `%APPDATA%\QuillNotes` in Explorer.

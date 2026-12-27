@@ -11,6 +11,8 @@ pub struct RenderOptions {
     pub heading_hashes: bool,
     /// Rule under headings 1–6.
     pub heading_rule: [bool; 6],
+    /// Use the window's whole width, ignoring the content width.
+    pub fit_window: bool,
     pub nums: [f32; NUM_COUNT],
 }
 
@@ -131,6 +133,7 @@ pub enum Opt {
     Bullets,
     HeadingHashes,
     HeadingRule(usize),
+    FitWindow,
     Num(usize),
 }
 
@@ -140,6 +143,7 @@ impl Default for RenderOptions {
             dash_bullets: false,
             heading_hashes: false,
             heading_rule: [true, true, false, false, false, false],
+            fit_window: false,
             nums: NUMS.map(|n| n.2),
         }
     }
@@ -166,6 +170,9 @@ impl RenderOptions {
                 }
             }
         }
+        if let Some(v) = s.get("render.fit_window") {
+            o.fit_window = v == "on";
+        }
         for (i, &(key, _, _, min, max, _)) in NUMS.iter().enumerate() {
             if let Some(v) = s
                 .get(&format!("render.{key}"))
@@ -191,6 +198,10 @@ impl RenderOptions {
             .map(|l| l.to_string())
             .collect();
         s.set("render.heading_rules", &levels.join(","));
+        s.set(
+            "render.fit_window",
+            if self.fit_window { "on" } else { "off" },
+        );
         for (i, &(key, ..)) in NUMS.iter().enumerate() {
             s.set(&format!("render.{key}"), &self.nums[i].to_string());
         }
@@ -207,6 +218,8 @@ impl Opt {
         let mut v = vec![Opt::Bullets, Opt::HeadingHashes];
         v.extend((0..6).map(Opt::HeadingRule));
         v.extend((0..NUM_COUNT).map(Opt::Num));
+        // Beside the content width, the last number.
+        v.push(Opt::FitWindow);
         v
     }
 
@@ -215,6 +228,7 @@ impl Opt {
             Opt::Bullets => "Lists: Bullet style".into(),
             Opt::HeadingHashes => "Headings: Always show # markers".into(),
             Opt::HeadingRule(l) => format!("Headings: Line under heading {}", l + 1),
+            Opt::FitWindow => "Layout: Fit content to window width".into(),
             Opt::Num(i) => NUMS[i].1.into(),
         }
     }
@@ -229,6 +243,8 @@ impl Opt {
             .into(),
             Opt::HeadingHashes => on_off(o.heading_hashes),
             Opt::HeadingRule(l) => on_off(o.heading_rule[l]),
+            Opt::FitWindow => on_off(o.fit_window),
+            Opt::Num(num::CONTENT_WIDTH) if o.fit_window => "Window width".into(),
             Opt::Num(i) => {
                 let unit = if matches!(i, num::LINE_HEIGHT | num::CODE_SIZE | num::UI_SIZE) {
                     "%"
@@ -246,6 +262,9 @@ impl Opt {
             Opt::Bullets => o.dash_bullets = !o.dash_bullets,
             Opt::HeadingHashes => o.heading_hashes = steps > 0,
             Opt::HeadingRule(l) => o.heading_rule[l] = steps > 0,
+            Opt::FitWindow => o.fit_window = steps > 0,
+            // Not in use, so its hidden value stays put.
+            Opt::Num(num::CONTENT_WIDTH) if o.fit_window => {}
             Opt::Num(i) => {
                 let (_, _, _, min, max, step) = NUMS[i];
                 o.nums[i] = (o.nums[i] + step * steps as f32).clamp(min, max);
@@ -259,6 +278,7 @@ impl Opt {
             Opt::Bullets => o.dash_bullets = !o.dash_bullets,
             Opt::HeadingHashes => o.heading_hashes = !o.heading_hashes,
             Opt::HeadingRule(l) => o.heading_rule[l] = !o.heading_rule[l],
+            Opt::FitWindow => o.fit_window = !o.fit_window,
             Opt::Num(_) => {}
         }
     }
@@ -429,7 +449,15 @@ mod tests {
         assert!(o.heading_hashes);
         Opt::HeadingHashes.adjust(&mut o, -1);
         assert!(!o.heading_hashes);
-        assert_eq!(Opt::all().len(), 2 + 6 + NUM_COUNT);
+        assert_eq!(Opt::all().len(), 2 + 6 + 1 + NUM_COUNT);
+
+        let width = Opt::Num(num::CONTENT_WIDTH);
+        Opt::FitWindow.activate(&mut o);
+        assert!(o.fit_window);
+        width.adjust(&mut o, 5);
+        assert_eq!(width.value_text(&o), "Window width");
+        Opt::FitWindow.adjust(&mut o, -1);
+        assert_eq!(width.value_text(&o), "‹ 760 px ›");
     }
 
     #[test]
@@ -438,6 +466,7 @@ mod tests {
             dash_bullets: true,
             heading_hashes: true,
             heading_rule: [false, true, true, false, false, true],
+            fit_window: true,
             ..Default::default()
         };
         o.nums[num::PARAGRAPH] = 9.0;
