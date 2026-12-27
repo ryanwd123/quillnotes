@@ -1796,11 +1796,14 @@ impl View {
         let col_w: Vec<f32> = if total <= width {
             natural
         } else {
-            let min_w = 60.0 * z;
-            natural
-                .iter()
-                .map(|&n| (n * width / total).max(min_w.min(n)))
-                .collect()
+            let mut min = vec![0.0; ncols];
+            for (cells, _) in &rows {
+                for (m, cell) in min.iter_mut().zip(cells) {
+                    let word = unsafe { cell.tb.layout.DetermineMinWidth() }.unwrap_or(0.0);
+                    *m = f32::max(*m, word + 2.0 * pad_x + 1.0);
+                }
+            }
+            fit_columns(&min, &natural, width, 60.0 * z)
         };
         let mut col_x = Vec::with_capacity(ncols);
         let mut x = 0.0;
@@ -4348,9 +4351,56 @@ fn callout_ink(first: &str) -> Ink {
     }
 }
 
+/// Column widths for a table too wide for `width`, shared out as browsers do: each
+/// column gets its longest word (`min`), then the rest goes by how much more each
+/// could use to reach its unwrapped width (`natural`). When even the words don't
+/// fit, the widest columns are cut to a common width, no less than `floor`.
+fn fit_columns(min: &[f32], natural: &[f32], width: f32, floor: f32) -> Vec<f32> {
+    let min: Vec<f32> = min
+        .iter()
+        .zip(natural)
+        .map(|(&m, &n)| m.max(floor).min(n))
+        .collect();
+    let spare = width - min.iter().sum::<f32>();
+    if spare >= 0.0 {
+        let want: f32 = natural.iter().sum::<f32>() - min.iter().sum::<f32>();
+        let share = if want > 0.0 { spare / want } else { 0.0 };
+        return min
+            .iter()
+            .zip(natural)
+            .map(|(&m, &n)| m + (n - m) * share)
+            .collect();
+    }
+    let mut sorted = min.clone();
+    sorted.sort_by(f32::total_cmp);
+    let (mut left, mut cap) = (width, floor);
+    for (i, &m) in sorted.iter().enumerate() {
+        cap = left / (sorted.len() - i) as f32;
+        if m > cap {
+            break;
+        }
+        left -= m;
+    }
+    min.iter().map(|&m| m.min(cap.max(floor))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_columns_keep_their_longest_word_when_squeezed() {
+        // A short column beside a very long one keeps its word, plus a small share.
+        let w = fit_columns(&[250.0, 80.0], &[500.0, 9000.0], 800.0, 60.0);
+        assert!(w[0] > 250.0 && w[0] < 300.0, "{w:?}");
+        assert!((w.iter().sum::<f32>() - 800.0).abs() < 0.1, "{w:?}");
+        // Words that can't all fit: only the widest columns are cut.
+        let w = fit_columns(&[100.0, 900.0, 700.0], &[100.0, 900.0, 800.0], 700.0, 60.0);
+        assert_eq!(w, [100.0, 300.0, 300.0]);
+        // Too many columns: none goes below the floor, or beyond its content.
+        let w = fit_columns(&[200.0, 40.0, 200.0], &[300.0, 40.0, 300.0], 90.0, 60.0);
+        assert_eq!(w, [60.0, 40.0, 60.0]);
+    }
 
     #[test]
     fn wrap_end_stops_before_the_space_a_line_wrapped_at() {
