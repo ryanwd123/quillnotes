@@ -44,3 +44,8 @@ This app is still in the development stage and has not been deployed anywhere. S
 - Reuse existing code where practical.
 - Keep functions and modules focused.
 - Add comments only where the reason for the code is not obvious.
+
+## Performance
+This app compiles quickly, so we can compile every iteration using the optimal release settings. 
+
+Make/Update a log where we record the release binary size, And the app startup time, idle performance, memory usage, and other information that you think of that we should keep track of. 
