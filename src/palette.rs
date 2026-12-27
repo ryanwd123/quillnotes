@@ -24,6 +24,7 @@ pub enum Command {
     DailyNote,
     PreviousDailyNote,
     NextDailyNote,
+    CopyPath,
     ToggleExplorer,
     ToggleOutline,
     ToggleSpellCheck,
@@ -90,6 +91,11 @@ const COMMANDS: &[(&str, Option<Action>, Command)] = &[
         "File: Next Daily Note",
         Some(Action::Run(Command::NextDailyNote)),
         Command::NextDailyNote,
+    ),
+    (
+        "File: Copy Path of Active File",
+        Some(Action::CopyPath),
+        Command::CopyPath,
     ),
     ("File: Quit (Close All Windows)", None, Command::Quit),
     (

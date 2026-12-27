@@ -1252,6 +1252,7 @@ impl App {
             Action::ZoomIn => self.set_zoom(self.view.zoom + ZOOM_STEP),
             Action::ZoomOut => self.set_zoom(self.view.zoom - ZOOM_STEP),
             Action::ZoomReset => self.set_zoom(1.0),
+            Action::CopyPath => self.copy_path_key(),
             Action::Run(cmd) => self.palette_command(cmd),
         }
     }
@@ -4031,6 +4032,7 @@ impl App {
             Command::WriteKeymap => self.write_keymap(),
             Command::WriteTheme => self.write_theme(),
             Command::ToggleSpellCheck => self.toggle_spell_check(),
+            Command::CopyPath => self.copy_active_path(),
             Command::CopyHtml => self.copy_html(),
             Command::Quit => platform::close_all_windows(),
             Command::Help => {

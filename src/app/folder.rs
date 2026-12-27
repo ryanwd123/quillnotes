@@ -818,6 +818,29 @@ impl App {
     // -----------------------------------------------------------------------
     // File operations
 
+    fn copy_path(&mut self, path: &Path) {
+        // The path may have come from the command line, relative or with `/`.
+        let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        platform::set_clipboard(self.hwnd, &full.to_string_lossy());
+        self.say("Copied the path");
+    }
+
+    pub(super) fn copy_active_path(&mut self) {
+        match self.doc.path.clone() {
+            Some(p) => self.copy_path(&p),
+            None => self.say("This note has not been saved to a file yet"),
+        }
+    }
+
+    /// The Copy Path key: the selected entry while the explorer has focus, as in
+    /// VS Code, otherwise the open file.
+    pub(super) fn copy_path_key(&mut self) {
+        match self.tree_sel.clone().filter(|_| self.tree_focus) {
+            Some(p) => self.copy_path(&p),
+            None => self.copy_active_path(),
+        }
+    }
+
     fn delete_path(&mut self, path: &Path) {
         if self.prefs.confirm_delete {
             let what = if path.is_dir() { "folder" } else { "file" };
@@ -1380,6 +1403,12 @@ impl App {
             },
             MenuItem::Separator,
             MenuItem::Item {
+                id: 8,
+                label: "Copy Path",
+                checked: false,
+                enabled: true,
+            },
+            MenuItem::Item {
                 id: 7,
                 label: "Reveal in File Explorer",
                 checked: false,
@@ -1408,6 +1437,11 @@ impl App {
             Some(7) => {
                 if let Some(p) = target {
                     platform::reveal(self.hwnd, &p);
+                }
+            }
+            Some(8) => {
+                if let Some(p) = target {
+                    self.copy_path(&p);
                 }
             }
             _ => {}
@@ -1482,6 +1516,28 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"caf\xe9");
         assert!(a.doc.is_dirty() && !a.autosave_pending());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copy_path_takes_the_open_file_or_the_focused_explorer_entry() {
+        let clip = |a: &App| platform::get_clipboard(a.hwnd);
+        let mut a = app("");
+        platform::set_clipboard(a.hwnd, "before");
+        a.copy_active_path();
+        assert_eq!(clip(&a).as_deref(), Some("before"));
+        a.doc.path = Some(PathBuf::from("C:/notes/open.md"));
+        a.tree_sel = Some(PathBuf::from(r"C:\notes\other.md"));
+        a.tree_focus = false;
+        a.copy_path_key();
+        assert_eq!(clip(&a).as_deref(), Some(r"C:\notes\open.md"));
+        a.tree_focus = true;
+        platform::sandbox::set_mods(false, true, true);
+        assert!(a.on_key(VK_C.0));
+        platform::sandbox::set_mods(false, false, false);
+        assert_eq!(clip(&a).as_deref(), Some(r"C:\notes\other.md"));
+        // The palette command names the active file, whatever has focus.
+        a.copy_active_path();
+        assert_eq!(clip(&a).as_deref(), Some(r"C:\notes\open.md"));
     }
 
     #[test]

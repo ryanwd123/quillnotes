@@ -29,6 +29,7 @@ pub enum Action {
     Save,
     SaveAs,
     CloseFile,
+    CopyPath,
     CloseWindow,
     Back,
     Forward,
@@ -176,6 +177,12 @@ const ACTIONS: &[(&str, &str, Action, &str)] = &[
         "close_file",
         Action::CloseFile,
         "Ctrl+W",
+    ),
+    (
+        "Files and folders",
+        "copy_path",
+        Action::CopyPath,
+        "Shift+Alt+C",
     ),
     (
         "Files and folders",

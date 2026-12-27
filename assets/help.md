@@ -20,6 +20,7 @@ Shortcuts follow VS Code where they don't clash with Markdown formatting (`Ctrl+
 | `Ctrl+O` | Open a file (or, without a folder, drop one on the window) |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save as |
 | `Ctrl+W` | Close the file |
+| `Shift+Alt+C` | Copy the path of the open file (of the selected entry when the explorer has focus) |
 | `Ctrl+Shift+N` / `Ctrl+Shift+W` | New window / close window |
 | `Ctrl+Q` | Quit: close every QuillNotes window |
 | `Alt+D` | Today's daily note (`journal/YYYY-MM-DD.md`, made if needed); **File: Previous / Next Daily Note** in the palette step through them |
@@ -37,7 +38,7 @@ When the open file changes on disk (a sync, `git pull`, another editor), QuillNo
 | `Delete` | Move to the Recycle Bin |
 | `Ctrl+X` then `Ctrl+V` | Move into the selected folder |
 | Drag and drop | Move onto a folder (or below the files: the top folder) |
-| Right-click | New file, new folder, rename, delete, reveal in File Explorer |
+| Right-click | New file, new folder, rename, delete, copy path, reveal in File Explorer |
 
 The buttons at the top of the explorer make a new file or folder, and the funnel shows only Markdown files (hiding `data` folders and other files). Drag the edge of the explorer or the outline to resize it.
 
